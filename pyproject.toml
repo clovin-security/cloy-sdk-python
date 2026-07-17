@@ -1,0 +1,64 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "cloy-sdk"
+version = "2.0.0"
+description = "Clovin Security SDK — Python client for pipeline scans, extension sessions, VPN access, and traffic proxy"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Clovin Security", email = "sdk@clovinsec.com" }]
+keywords = ["security", "pentest", "devsecops", "appsec", "cloy", "clovin"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Security",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
+requires-python = ">=3.10"
+dependencies = [
+    "httpx>=0.27.0",
+    "websockets>=12.0",
+    "pydantic>=2.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+    "respx>=0.21",
+    "ruff>=0.4",
+    "mypy>=1.10",
+]
+mitmproxy = [
+    "mitmproxy>=10.0",
+]
+
+[project.urls]
+Homepage = "https://clovinsec.com"
+Documentation = "https://docs.clovinsec.com/sdk"
+Repository = "https://github.com/ClovinSecurity/cloy-sdk"
+Issues = "https://github.com/ClovinSecurity/cloy-sdk/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["cloy"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+# Suites live in the consolidated hub (cloy-backend-tests/tests/sdk/).
+testpaths = ["../../../cloy-backend-tests/tests/sdk"]
+pythonpath = ["."]
