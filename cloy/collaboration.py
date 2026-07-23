@@ -18,14 +18,12 @@ Note:
 
 from __future__ import annotations
 
+import httpx
 from typing import Any, Optional
 
-import httpx
-
 from .auth import build_auth_headers
-
-DEFAULT_BASE_URL = "https://api.clovinsec.com"
-DEFAULT_TIMEOUT = 30.0
+from .constants import DEFAULT_BASE_URL, DEFAULT_TIMEOUT, USER_AGENT
+from .http_utils import parse_response_json
 
 
 class CollaborationApiError(Exception):
@@ -107,16 +105,13 @@ class CollaborationClient:
         headers = {
             **build_auth_headers(api_key=self._api_key, bearer_token=self._bearer_token),
             "Content-Type": "application/json",
-            "User-Agent": "cloy-sdk-python/2.0.0",
+            "User-Agent": USER_AGENT,
         }
         with httpx.Client(timeout=self._timeout) as client:
             resp = client.request(
                 method, url, json=body, params=params, headers=headers
             )
-            try:
-                data = resp.json()
-            except Exception:
-                data = {}
+            data = parse_response_json(resp, error_factory=CollaborationApiError)
             if resp.is_error:
                 msg = data.get("detail") or data.get("message") or resp.reason_phrase
                 raise CollaborationApiError(msg, resp.status_code, data)

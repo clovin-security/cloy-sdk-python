@@ -38,15 +38,19 @@ Note:
 from __future__ import annotations
 
 import json
+import logging
 import re
 import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 from urllib.parse import urlparse, urlencode, parse_qs
 
 from .exceptions import ProxyError
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_WS_ENDPOINT = "wss://api.clovinsec.com/ws/browser-extension"
 DEFAULT_FLUSH_INTERVAL_MS = 3000
@@ -179,8 +183,9 @@ class ProxyClient:
         if self._ws:
             try:
                 self._ws.close()
-            except Exception:
-                pass
+            except (OSError, RuntimeError, AttributeError) as exc:
+                logger.warning("ProxyClient WebSocket close failed: %s", exc)
+                self._emit_error(ProxyError(f"WebSocket close failed: {exc}"))
             self._ws = None
             self._ws_ready = False
 
@@ -425,7 +430,7 @@ class ProxyClient:
         return {
             "log": {
                 "version": "1.2",
-                "creator": {"name": "cloy-sdk-python ProxyClient", "version": "2.0.0"},
+                "creator": {"name": "cloy-sdk-python ProxyClient", "version": SDK_VERSION},
                 "entries": entries,
             }
         }
@@ -452,10 +457,11 @@ class ProxyClient:
         self._config.mode = mode
         if self._ws_ready and self._ws is not None:
             try:
-                import json as _json
-                self._ws.send(_json.dumps({"type": "mode_change", "mode": mode}))
-            except Exception:
-                pass
+                self._ws.send(json.dumps({"type": "mode_change", "mode": mode}))
+            except (OSError, RuntimeError, ConnectionError) as exc:
+                logger.warning("ProxyClient mode_change send failed: %s", exc)
+                self._ws_ready = False
+                self._emit_error(ProxyError(f"mode_change send failed: {exc}"))
 
     def update_config(
         self,
@@ -538,7 +544,7 @@ class ProxyClient:
         try:
             self._ws.send(payload)
             self._stats["lastFlushAt"] = _now_iso()
-        except Exception as e:
+        except (OSError, RuntimeError, ConnectionError) as e:
             with self._queue_lock:
                 self._queue = batch + self._queue
             self._ws_ready = False
@@ -552,7 +558,11 @@ class ProxyClient:
         while not self._stop_event.is_set():
             try:
                 self._connect_ws()
-            except Exception as e:
+            except ProxyError as e:
+                self._emit_error(e)
+                if "websockets" in str(e).lower():
+                    break
+            except (OSError, RuntimeError, ConnectionError) as e:
                 self._emit_error(ProxyError(f"WebSocket connect error: {e}"))
 
             if self._stop_event.is_set():
@@ -567,25 +577,33 @@ class ProxyClient:
 
     def _connect_ws(self) -> None:
         try:
-            import websockets  # type: ignore[import]
             import asyncio
 
-            async def _run() -> None:
-                url = self._config.ws_endpoint
-                if self._config.session_token:
-                    sep = "&" if "?" in url else "?"
-                    url = f"{url}{sep}token={self._config.session_token}&mode={self._config.mode}&client=python-sdk"
+            import websockets
+        except ImportError as exc:
+            raise ProxyError(
+                "websockets package is required for ProxyClient "
+                "(pip install websockets). No HTTP fallback is supported."
+            ) from exc
 
-                async with websockets.connect(url) as ws:
-                    self._ws = ws
-                    self._ws_ready = True
-                    self._reconnect_attempts = 0
-                    async for message in ws:
-                        self._handle_server_message(message)
+        async def _run() -> None:
+            url = self._config.ws_endpoint
+            if self._config.session_token:
+                sep = "&" if "?" in url else "?"
+                url = (
+                    f"{url}{sep}token={self._config.session_token}"
+                    f"&mode={self._config.mode}&client=python-sdk"
+                )
 
+            async with websockets.connect(url) as ws:
+                self._ws = ws
+                self._ws_ready = True
+                self._reconnect_attempts = 0
+                async for message in ws:
+                    self._handle_server_message(message)
+
+        try:
             asyncio.run(_run())
-        except ImportError:
-            self._use_http_fallback = True
         finally:
             self._ws_ready = False
             self._ws = None
@@ -593,7 +611,8 @@ class ProxyClient:
     def _handle_server_message(self, raw: str) -> None:
         try:
             msg = json.loads(raw)
-        except Exception:
+        except (json.JSONDecodeError, TypeError) as exc:
+            logger.warning("ProxyClient ignored invalid server message: %s", exc)
             return
 
         if msg.get("type") == "finding":
@@ -603,8 +622,9 @@ class ProxyClient:
             for h in self._finding_handlers:
                 try:
                     h(finding)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.exception("ProxyClient on_finding handler raised: %s", exc)
+                    self._emit_error(ProxyError(f"on_finding handler error: {exc}"))
 
     # =========================================================================
     # INTERNAL: filtering + stats
@@ -642,8 +662,8 @@ class ProxyClient:
         for h in self._error_handlers:
             try:
                 h(err)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.exception("ProxyClient on_error handler raised: %s", exc)
 
 
 # =============================================================================
@@ -651,15 +671,31 @@ class ProxyClient:
 # =============================================================================
 
 def _now_iso() -> str:
-    from datetime import datetime, timezone
+    """Return the current UTC time as an ISO-8601 string."""
     return datetime.now(timezone.utc).isoformat()
 
 
 def _strip_headers(headers: dict[str, str]) -> dict[str, str]:
+    """Remove sensitive headers before transmission.
+
+    Args:
+        headers: Original request/response headers.
+
+    Returns:
+        Filtered header dict without auth/cookie/api-key headers.
+    """
     return {k: v for k, v in headers.items() if k.lower() not in STRIP_HEADERS}
 
 
 def _sanitize_url(url: str) -> str:
+    """Redact auth-related query parameters from a URL.
+
+    Args:
+        url: Raw request URL.
+
+    Returns:
+        Sanitized URL string (truncated to 2000 chars on parse failure).
+    """
     try:
         parsed = urlparse(url)
         qs = parse_qs(parsed.query, keep_blank_values=True)
@@ -671,7 +707,8 @@ def _sanitize_url(url: str) -> str:
                 sanitized_qs[key] = values
         new_query = urlencode({k: v[0] for k, v in sanitized_qs.items()})
         return parsed._replace(query=new_query).geturl()
-    except Exception:
+    except (ValueError, TypeError) as exc:
+        logger.warning("ProxyClient URL sanitize failed: %s", exc)
         return url[:2000]
 
 

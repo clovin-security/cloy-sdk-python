@@ -22,19 +22,22 @@ from __future__ import annotations
 
 import secrets
 import time
-from typing import Any, Callable, Optional
 
 import httpx
+from typing import Any, Callable, Optional
 
 from .auth import build_auth_headers
+from .constants import (
+    DEFAULT_BASE_URL,
+    DEFAULT_TIMEOUT,
+    IDEMPOTENT_METHODS,
+    MAX_RETRIES,
+    RETRY_BASE_DELAY,
+    RETRY_STATUSES,
+    USER_AGENT,
+)
+from .http_utils import parse_response_json
 
-DEFAULT_BASE_URL = "https://api.clovinsec.com"
-DEFAULT_TIMEOUT = 30.0
-
-_RETRY_STATUSES = {429, 503, 502, 504}
-_MAX_RETRIES = 3
-_RETRY_BASE_DELAY = 1.0
-_IDEMPOTENT_METHODS = {"POST", "PUT", "PATCH"}
 
 class McpApiError(Exception):
     """Raised when the MCP servers API returns an error response.
@@ -113,7 +116,7 @@ class McpClient:
             headers={
                 **auth_headers,
                 "Content-Type": "application/json",
-                "User-Agent": "cloy-sdk-python/2.0.0",
+                "User-Agent": USER_AGENT,
             },
             timeout=self._timeout,
         )
@@ -150,16 +153,16 @@ class McpClient:
             "X-Cloy-Request-Id": req_id,
         }
         self._last_request_id = req_id
-        if method in _IDEMPOTENT_METHODS:
+        if method in IDEMPOTENT_METHODS:
             extra_headers["Idempotency-Key"] = secrets.token_urlsafe(24)
 
         if self._on_request:
             self._on_request(method, path, extra_headers)
         start = time.monotonic()
 
-        delay = _RETRY_BASE_DELAY
+        delay = RETRY_BASE_DELAY
         last_exc: Exception = McpApiError("No attempts made", 0)
-        for attempt in range(_MAX_RETRIES + 1):
+        for attempt in range(MAX_RETRIES + 1):
             try:
                 resp = self._http.request(method, url, json=body, params=params, headers=extra_headers)
             except httpx.TimeoutException as e:
@@ -167,11 +170,11 @@ class McpClient:
             except httpx.RequestError as e:
                 raise McpApiError(f"Network error: {e}", 0) from e
 
-            if resp.status_code not in _RETRY_STATUSES:
+            if resp.status_code not in RETRY_STATUSES:
                 break
 
-            if attempt == _MAX_RETRIES:
-                last_exc = McpApiError(f"Server error after {_MAX_RETRIES} retries", resp.status_code, {})
+            if attempt == MAX_RETRIES:
+                last_exc = McpApiError(f"Server error after {MAX_RETRIES} retries", resp.status_code, {})
                 break
 
             retry_after = resp.headers.get("Retry-After", "")
@@ -185,10 +188,7 @@ class McpClient:
                 self._on_response(method, path, resp.status_code, time.monotonic() - start, self._last_request_id)
             raise last_exc
 
-        try:
-            data = resp.json()
-        except Exception:
-            data = {}
+        data = parse_response_json(resp, error_factory=McpApiError)
 
         if self._on_response:
             self._on_response(method, path, resp.status_code, time.monotonic() - start, self._last_request_id)

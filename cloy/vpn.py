@@ -21,6 +21,7 @@ Note:
 
 from __future__ import annotations
 
+import json
 import os
 import secrets
 import time
@@ -69,6 +70,14 @@ class VpnProviderInfo:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "VpnProviderInfo":
+        """Build a VpnProviderInfo from an API response dict.
+
+        Args:
+            d: Provider payload from the VPN API.
+
+        Returns:
+            Populated VpnProviderInfo instance.
+        """
         return cls(
             id=d.get("id", ""),
             name=d.get("name", ""),
@@ -103,6 +112,14 @@ class VpnStatus:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "VpnStatus":
+        """Build a VpnStatus from an API response dict.
+
+        Args:
+            d: Status payload from the VPN API.
+
+        Returns:
+            Populated VpnStatus instance.
+        """
         return cls(
             provider_id=d.get("providerId", ""),
             connected=d.get("connected", False),
@@ -248,17 +265,32 @@ class VpnClient:
 
         try:
             data = resp.json()
-        except Exception:
-            data = {"detail": resp.text}
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise VpnApiError(
+                f"Invalid JSON response: {exc}",
+                resp.status_code,
+                {"raw": (resp.text or "")[:500]},
+            ) from exc
 
         if self._on_response:
             self._on_response(method, path, resp.status_code, time.monotonic() - start, self._last_request_id)
 
         if not resp.is_success:
-            msg = data.get("detail") or data.get("message") or resp.reason_phrase
-            raise VpnApiError(str(msg), resp.status_code, data)
+            payload = data if isinstance(data, dict) else {"raw": (resp.text or "")[:500]}
+            msg = (
+                payload.get("detail") or payload.get("message") or resp.reason_phrase
+                if isinstance(payload, dict)
+                else resp.reason_phrase
+            )
+            raise VpnApiError(str(msg), resp.status_code, payload)
 
-        return data  # type: ignore[return-value]
+        if not isinstance(data, dict):
+            raise VpnApiError(
+                f"JSON response was not an object (type={type(data).__name__})",
+                resp.status_code,
+                {"raw": (resp.text or "")[:500]},
+            )
+        return data
 
     # =========================================================================
     # PROVIDERS

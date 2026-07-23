@@ -81,7 +81,8 @@ def validate_target(value: object) -> bool:
     if re.match(r"^https?://", value, re.I):
         try:
             host = (urlparse(value).hostname or "").lower()
-        except Exception:
+        except (ValueError, TypeError) as exc:
+            logger.warning("validate_target: failed to parse URL host: %s", exc)
             return False
         if re.match(r"^(localhost|127\.|0\.0\.0\.0|::1$)", host):
             return False
@@ -140,7 +141,7 @@ async def retry(
     for i in range(1, attempts + 1):
         try:
             return await fn()
-        except BaseException as exc:
+        except Exception as exc:
             last = exc
             if i == attempts:
                 raise
@@ -161,33 +162,33 @@ def verify_cloy_webhook_signature(
     *,
     secret: str | None = None,
 ) -> tuple[bool, str | None]:
-    """Verify ``X-Cloy-Signature`` HMAC-SHA256 hex digest.
+    """Verify ``X-Cloy-Signature`` HMAC-SHA256 hex digest (fail-closed).
 
-    Returns ``(ok, error_message)``. In development without a secret, returns
-    ``(True, None)`` after logging a warning.
+    Returns ``(ok, error_message)``. Missing secret or signature always fails
+    closed — never skip verification based on environment.
 
     Args:
         raw_body: Raw request body bytes.
         signature: Value of the ``X-Cloy-Signature`` header.
-        secret: HMAC secret. Falls back to ``CLOY_WEBHOOK_SECRET`` env var.
+        secret: HMAC secret. Defaults to ``CLOY_WEBHOOK_SECRET`` env var.
 
     Returns:
         Tuple of (is_valid: bool, error_message: str | None).
     """
     secret = secret if secret is not None else os.environ.get("CLOY_WEBHOOK_SECRET")
     if not secret:
-        env = (os.environ.get("NODE_ENV") or os.environ.get("ENV") or "development").lower()
-        if env != "development":
-            return False, "Webhook endpoint unavailable — CLOY_WEBHOOK_SECRET not configured"
-        logger.warning("[cloy-webhook] CLOY_WEBHOOK_SECRET not set — skipping signature check (dev only)")
-        return True, None
+        logger.error("[cloy-webhook] CLOY_WEBHOOK_SECRET not configured — rejecting request")
+        return False, "Webhook endpoint unavailable — CLOY_WEBHOOK_SECRET not configured"
 
     sig = (signature or "").strip()
+    if not sig:
+        return False, "Missing X-Cloy-Signature header"
     expected = hmac.new(secret.encode(), raw_body, hashlib.sha256).hexdigest()
     try:
         if not hmac.compare_digest(sig, expected):
             return False, "Invalid webhook signature"
-    except Exception:
+    except (TypeError, ValueError) as exc:
+        logger.warning("[cloy-webhook] signature compare failed: %s", exc)
         return False, "Invalid webhook signature"
     return True, None
 

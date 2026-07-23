@@ -118,6 +118,7 @@ def build_mcp_auth_headers(mcp_token: str) -> dict[str, str]:
     """Build authentication headers for MCP protocol endpoints.
 
     Requires a ``cloy_mcp_*`` token from Organization Settings.
+    Canonical Python name (JS ``@cloy/sdk`` uses ``resolveMcpAuthHeaders``).
 
     Args:
         mcp_token: The MCP protocol token (``cloy_mcp_*``).
@@ -127,22 +128,10 @@ def build_mcp_auth_headers(mcp_token: str) -> dict[str, str]:
 
     Raises:
         ValueError: If the token does not start with ``cloy_mcp_``.
+
+    Example:
+        >>> build_mcp_auth_headers("cloy_mcp_live_abc")
     """
     if not is_mcp_token(mcp_token):
         raise ValueError("McpProtocolClient requires a cloy_mcp_* token")
     return {"Authorization": f"Bearer {mcp_token}"}
-
-
-def resolve_mcp_auth_headers(mcp_token: str) -> dict[str, str]:
-    """Alias for :func:`build_mcp_auth_headers` (matches ``@cloy/sdk`` naming).
-
-    Args:
-        mcp_token: The MCP protocol token (``cloy_mcp_*``).
-
-    Returns:
-        dict with ``Authorization: Bearer <token>`` header.
-
-    Example:
-        >>> resolve_mcp_auth_headers("cloy_mcp_live_abc")
-    """
-    return build_mcp_auth_headers(mcp_token)

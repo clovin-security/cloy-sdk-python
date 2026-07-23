@@ -17,6 +17,7 @@ Note:
 
 from __future__ import annotations
 
+import json
 import secrets
 import time
 from typing import Any, Callable, Optional
@@ -87,6 +88,12 @@ class McpSessionClient:
         """Close the underlying HTTP client."""
         self._http.close()
 
+    def __enter__(self) -> "McpSessionClient":
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
     def _request(
         self,
         method: str,
@@ -131,8 +138,12 @@ class McpSessionClient:
 
         try:
             data = resp.json()
-        except Exception:
-            data = {}
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise CloyApiError(
+                f"Invalid JSON response: {exc}",
+                resp.status_code,
+                {"raw": (resp.text or "")[:500]},
+            ) from exc
 
         if self._on_response:
             self._on_response(method, path, resp.status_code, time.monotonic() - start, self._last_request_id)

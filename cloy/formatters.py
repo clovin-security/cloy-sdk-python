@@ -72,8 +72,8 @@ def from_run_result(
 
     Args:
         result: Pipeline run result from ``CloyClient.get_run_results``.
-        persona: Agent persona (falls back to ``summary.persona``).
-        target: Scan target (falls back to ``summary.target``).
+        persona: Agent persona (uses ``summary.persona`` when empty).
+        target: Scan target (uses ``summary.target`` when empty).
 
     Returns:
         Normalized ``PipelineRunResult``.

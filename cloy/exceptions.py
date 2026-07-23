@@ -94,19 +94,13 @@ class CloyApiError(Exception):
 class PipelineLimitExceededError(CloyApiError):
     """Raised when a tenant exceeds pipeline usage limits."""
 
-    pass
-
 
 class SubscriptionRequiredError(CloyApiError):
     """Raised when the current subscription tier does not include the feature."""
 
-    pass
-
 
 class InsufficientPermissionsError(CloyApiError):
     """Raised when the caller lacks required permissions for an action."""
-
-    pass
 
 
 class ExtensionsApiError(Exception):

@@ -61,8 +61,8 @@ from .auth import (
     is_extension_token,
     build_auth_headers,
     build_mcp_auth_headers,
-    resolve_mcp_auth_headers,
 )
+from .constants import SDK_VERSION
 from .middleware import (
     POLL_MS,
     MAX_POLLS,
@@ -98,8 +98,7 @@ from .exceptions import (
     ProxyError,
 )
 
-__version__ = "2.0.0"
-SDK_VERSION = __version__
+__version__ = SDK_VERSION
 __all__ = [
     # Core
     "CloyClient",
@@ -132,7 +131,6 @@ __all__ = [
     "is_extension_token",
     "build_auth_headers",
     "build_mcp_auth_headers",
-    "resolve_mcp_auth_headers",
     # Plugin HTTP middleware (Flask / FastAPI)
     "POLL_MS",
     "MAX_POLLS",

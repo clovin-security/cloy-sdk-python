@@ -18,6 +18,7 @@ Note:
 
 from __future__ import annotations
 
+import json
 from typing import Any, Optional
 
 import httpx
@@ -110,13 +111,22 @@ class SiemClient:
             "User-Agent": "cloy-sdk-python/2.0.0",
         }
         with httpx.Client(timeout=self._timeout) as client:
-            resp = client.request(
-                method, url, json=body, params=params, headers=headers
-            )
+            try:
+                resp = client.request(
+                    method, url, json=body, params=params, headers=headers
+                )
+            except httpx.TimeoutException as e:
+                raise SiemApiError(f"Request timed out: {e}", 0) from e
+            except httpx.RequestError as e:
+                raise SiemApiError(f"Network error: {e}", 0) from e
             try:
                 data = resp.json()
-            except Exception:
-                data = {}
+            except (json.JSONDecodeError, ValueError) as exc:
+                raise SiemApiError(
+                    f"Invalid JSON response: {exc}",
+                    resp.status_code,
+                    {"raw": (resp.text or "")[:500]},
+                ) from exc
             if resp.is_error:
                 msg = data.get("detail") or data.get("message") or resp.reason_phrase
                 raise SiemApiError(msg, resp.status_code, data)

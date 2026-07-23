@@ -1,5 +1,16 @@
 #!/usr/bin/env python3
-"""Verify pipeline / webhook / extension / MCP integration API flows."""
+"""Verify pipeline / webhook / extension / MCP integration API flows.
+
+Requires credentials from the environment — never embeds secrets.
+Missing credentials cause SKIP (not invented PASS).
+
+Usage:
+    CLOY_API_KEY=... CLOY_EXT_TOKEN=... CLOY_ACCESS_TOKEN=... \\
+      python scripts/verify_integration_flows.py [base_url]
+
+Args:
+    base_url: Optional API base (argv[1] or CLOY_BASE_URL).
+"""
 
 from __future__ import annotations
 
@@ -13,21 +24,30 @@ from typing import Any, Callable, Optional
 
 from cloy import CloyClient
 from cloy.exceptions import CloyApiError
-from cloy.webhooks import WebhooksClient
+from cloy.webhooks import WebhooksApiError, WebhooksClient
 
 DEFAULT_BASE = os.environ.get("CLOY_BASE_URL", "http://localhost:8001")
-DEFAULT_PIPELINE_KEY = os.environ.get("CLOY_API_KEY", "")
-DEFAULT_EXT_TOKEN = os.environ.get("CLOY_EXT_TOKEN", "")
-DEFAULT_JWT = os.environ.get("CLOY_ACCESS_TOKEN", "")
 
 
 @dataclass
 class FlowResult:
+    """Result row for one integration flow check.
+
+    Attributes:
+        name: Human-readable flow name.
+        method: HTTP method.
+        path: API path exercised.
+        auth: Auth scheme description.
+        status: PASS | FAIL | SKIP.
+        http_code: Optional HTTP status code.
+        detail: Short diagnostic message.
+    """
+
     name: str
     method: str
     path: str
     auth: str
-    status: str  # PASS | FAIL | SKIP
+    status: str
     http_code: Optional[int] = None
     detail: str = ""
 
@@ -41,6 +61,22 @@ def http_json(
     api_key: Optional[str] = None,
     body: Optional[dict] = None,
 ) -> tuple[int, Any]:
+    """Perform an HTTP JSON request and return ``(status, payload)``.
+
+    Args:
+        base_url: API base URL.
+        method: HTTP method.
+        path: Absolute API path.
+        bearer: Optional bearer token.
+        api_key: Optional ``X-Cloy-Api-Key`` value.
+        body: Optional JSON body.
+
+    Returns:
+        Tuple of HTTP status code and parsed JSON (or raw wrapper on decode failure).
+
+    Raises:
+        urllib.error.URLError: On connection failures.
+    """
     url = f"{base_url.rstrip('/')}{path}"
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if bearer:
@@ -52,7 +88,12 @@ def http_json(
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
             raw = resp.read().decode()
-            return resp.status, json.loads(raw) if raw else {}
+            if not raw:
+                return resp.status, {}
+            try:
+                return resp.status, json.loads(raw)
+            except json.JSONDecodeError as exc:
+                return resp.status, {"raw": raw[:500], "jsonError": str(exc)}
     except urllib.error.HTTPError as exc:
         raw = exc.read().decode(errors="replace")
         try:
@@ -70,6 +111,16 @@ def run_flow(
     auth: str,
     fn: Callable[[], tuple[bool, str, Optional[int]]],
 ) -> None:
+    """Execute one flow and append a PASS/FAIL result.
+
+    Args:
+        results: Accumulator list.
+        name: Flow display name.
+        method: HTTP method label.
+        path: API path label.
+        auth: Auth scheme label.
+        fn: Callable returning ``(ok, detail, http_code)``.
+    """
     try:
         ok, detail, code = fn()
         results.append(
@@ -83,7 +134,7 @@ def run_flow(
                 detail=detail,
             )
         )
-    except Exception as exc:  # noqa: BLE001 — smoke script
+    except (CloyApiError, WebhooksApiError, urllib.error.URLError, ValueError, TypeError, OSError) as exc:
         results.append(
             FlowResult(
                 name=name,
@@ -97,17 +148,24 @@ def run_flow(
 
 
 def main() -> int:
+    """Run all configured integration flow checks.
+
+    Returns:
+        0 when no FAIL rows; 1 when any FAIL or API unreachable.
+    """
     base_url = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_BASE
-    pipeline_key = sys.argv[2] if len(sys.argv) > 2 else DEFAULT_PIPELINE_KEY
-    ext_token = os.environ.get("CLOY_EXT_TOKEN", DEFAULT_EXT_TOKEN)
-    jwt = os.environ.get("CLOY_ACCESS_TOKEN", DEFAULT_JWT)
+    pipeline_key = os.environ.get("CLOY_API_KEY", "")
+    if len(sys.argv) > 2 and sys.argv[2]:
+        pipeline_key = sys.argv[2]
+    ext_token = os.environ.get("CLOY_EXT_TOKEN", "")
+    jwt = os.environ.get("CLOY_ACCESS_TOKEN", "")
 
     print(f"Target: {base_url}\n")
     results: list[FlowResult] = []
 
-    # Reachability
-    code, _ = http_json(base_url, "GET", "/api/v1/pipeline/health")
-    if code == 0:
+    try:
+        code, _ = http_json(base_url, "GET", "/api/v1/pipeline/health")
+    except urllib.error.URLError as exc:
         results.append(
             FlowResult(
                 "API reachable",
@@ -116,11 +174,12 @@ def main() -> int:
                 "none",
                 "FAIL",
                 None,
-                "connection refused or timeout",
+                f"connection error: {exc}",
             )
         )
         _print_table(results)
         return 1
+
     reachable = code in (200, 401, 403)
     results.append(
         FlowResult(
@@ -183,18 +242,18 @@ def main() -> int:
 
     if ext_token:
         def _ws_ticket() -> tuple[bool, str, Optional[int]]:
-            code, body = http_json(
+            status, body = http_json(
                 base_url,
                 "POST",
                 "/api/v1/integrations/extension/ws-ticket",
                 bearer=ext_token,
                 body={},
             )
-            if code == 200 and isinstance(body, dict):
+            if status == 200 and isinstance(body, dict):
                 ticket = body.get("data") or body
-                return True, f"ticket keys={list(ticket.keys())[:5]}", code
+                return True, f"ticket keys={list(ticket.keys())[:5]}", status
             msg = body.get("message") or body.get("detail") or str(body)[:200]
-            return False, f"{code}: {msg}", code
+            return False, f"{status}: {msg}", status
 
         run_flow(
             results,
@@ -219,10 +278,15 @@ def main() -> int:
 
     if jwt:
         def _tenant_webhooks() -> tuple[bool, str, Optional[int]]:
-            wh = WebhooksClient(access_token=jwt, base_url=base_url)
-            data = wh.list_webhooks()
-            total = data.get("total", len(data.get("webhooks", [])))
-            return True, f"total={total}", 200
+            wh = WebhooksClient(bearer_token=jwt, base_url=base_url)
+            try:
+                data = wh.list_webhooks()
+                total = data.get("total", len(data.get("webhooks", [])))
+                return True, f"total={total}", 200
+            except WebhooksApiError as exc:
+                return False, f"{exc.status_code}: {exc}", exc.status_code
+            finally:
+                wh.close()
 
         run_flow(
             results,
@@ -234,20 +298,20 @@ def main() -> int:
         )
 
         def _mcp_tokens() -> tuple[bool, str, Optional[int]]:
-            code, body = http_json(
+            status, body = http_json(
                 base_url,
                 "GET",
                 "/api/v1/integrations/mcp-tokens",
                 bearer=jwt,
             )
-            if code == 200:
-                data = body.get("data", body)
-                tokens = data.get("tokens", data.get("items", []))
+            if status == 200:
+                data = body.get("data", body) if isinstance(body, dict) else {}
+                tokens = data.get("tokens", data.get("items", [])) if isinstance(data, dict) else None
                 if isinstance(tokens, list):
-                    return True, f"count={len(tokens)}", code
-                return True, "ok", code
+                    return True, f"count={len(tokens)}", status
+                return False, f"{status}: unexpected tokens payload shape", status
             msg = body.get("message") or body.get("detail") or str(body)[:200]
-            return False, f"{code}: {msg}", code
+            return False, f"{status}: {msg}", status
 
         run_flow(
             results,
@@ -259,18 +323,18 @@ def main() -> int:
         )
 
         def _dashboard_runs() -> tuple[bool, str, Optional[int]]:
-            code, body = http_json(
+            status, body = http_json(
                 base_url,
                 "GET",
                 "/api/v1/pipeline/dashboard/runs?limit=3",
                 bearer=jwt,
             )
-            if code == 200:
-                data = body.get("data", body)
-                runs = data.get("runs", [])
-                return True, f"runs={len(runs)}", code
+            if status == 200:
+                data = body.get("data", body) if isinstance(body, dict) else {}
+                runs = data.get("runs", []) if isinstance(data, dict) else []
+                return True, f"runs={len(runs)}", status
             msg = body.get("message") or body.get("detail") or str(body)[:200]
-            return False, f"{code}: {msg}", code
+            return False, f"{status}: {msg}", status
 
         run_flow(
             results,
@@ -296,6 +360,11 @@ def main() -> int:
 
 
 def _print_table(results: list[FlowResult]) -> None:
+    """Print a compact status table for flow results.
+
+    Args:
+        results: Flow result rows.
+    """
     print(f"{'Status':<6} {'HTTP':<5} {'Flow':<35} {'Path'}")
     print("-" * 100)
     for r in results:

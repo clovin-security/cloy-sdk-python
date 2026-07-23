@@ -19,27 +19,39 @@ Note:
 
 from __future__ import annotations
 
-import os
 import json
+import logging
+import os
+import re
 import secrets
 import time
+
+import httpx
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator, Literal, Optional
 
-import httpx
-
-from .exceptions import CloyApiError
 from .auth import build_auth_headers, is_pipeline_api_key
-from .pipeline_helpers import normalize_pipeline_run_body, normalize_pipeline_kwargs
+from .constants import (
+    DEFAULT_BASE_URL,
+    DEFAULT_TIMEOUT,
+    IDEMPOTENT_METHODS,
+    MAX_POLL_SECONDS,
+    MAX_RETRIES,
+    POLL_INTERVAL,
+    POLL_INTERVAL_MAX,
+    POLL_INTERVAL_MIN,
+    RETRY_BASE_DELAY,
+    RETRY_STATUSES,
+    USER_AGENT,
+)
+from .exceptions import CloyApiError
+from .http_utils import parse_response_json
 from .middleware import validate_target
+from .pipeline_helpers import normalize_pipeline_kwargs, normalize_pipeline_run_body
 
-DEFAULT_BASE_URL = "https://api.clovinsec.com"
-DEFAULT_TIMEOUT = 30.0
-POLL_INTERVAL = 5.0
-POLL_INTERVAL_MIN = 1.0
-POLL_INTERVAL_MAX = 5.0
-MAX_POLL_SECONDS = 1800
-SDK_VERSION = "2.0.0"
+logger = logging.getLogger(__name__)
+
+_TERMINAL_RUN_STATUS_RE = re.compile(r"ended with status:", re.IGNORECASE)
 
 SdkEventType = Literal["request", "response", "error", "retry", "rate_limited"]
 SdkEventHandler = Callable[[dict[str, Any]], None]
@@ -61,15 +73,6 @@ def _normalize_start_run_response(resp: dict[str, Any]) -> dict[str, Any]:
         if "data" in resp:
             resp["data"] = data
     return resp
-
-# POST/PUT/PATCH paths where the SDK auto-injects an Idempotency-Key so a
-# network retry never double-executes a scan, ingest, or webhook registration.
-_IDEMPOTENT_METHODS = {"POST", "PUT", "PATCH"}
-# Transient status codes that the SDK will retry (with Retry-After respect)
-_RETRY_STATUSES = {429, 503, 502, 504}
-_MAX_RETRIES = 3
-_RETRY_BASE_DELAY = 1.0  # seconds; doubled each attempt
-
 
 # =============================================================================
 # RESULT DATACLASSES
@@ -308,7 +311,7 @@ class CloyClient:
             base_url=self._base_url,
             headers={
                 **auth_headers,
-                "User-Agent": f"cloy-sdk-python/{SDK_VERSION}",
+                "User-Agent": USER_AGENT,
             },
             timeout=self._timeout,
         )
@@ -349,12 +352,23 @@ class CloyClient:
         self._event_handlers.get(event, []).remove(handler)
 
     def _emit(self, event: SdkEventType, data: dict[str, Any]) -> None:
+        """Dispatch an SDK event to registered handlers.
+
+        Args:
+            event: Event type (``client.py`` ``on`` / ``off`` / ``_request``).
+            data: Event payload dict.
+        """
         payload: dict[str, Any] = {"type": event, "data": data}
         for handler in self._event_handlers.get(event, []):
             try:
                 handler(payload)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.error(
+                    "[cloy-sdk] SdkEventHandler for %r raised: %s",
+                    event,
+                    exc,
+                    exc_info=True,
+                )
 
     # =========================================================================
     # HTTP HELPER
@@ -374,7 +388,7 @@ class CloyClient:
             "X-Cloy-Request-Id": req_id,
         }
         self._last_request_id = req_id
-        if method in _IDEMPOTENT_METHODS:
+        if method in IDEMPOTENT_METHODS:
             # Caller-supplied key takes precedence; otherwise auto-generate one.
             extra_headers["Idempotency-Key"] = idempotency_key or secrets.token_urlsafe(24)
 
@@ -387,9 +401,9 @@ class CloyClient:
             self._on_request(method, path, extra_headers)
         start = time.monotonic()
 
-        delay = _RETRY_BASE_DELAY
+        delay = RETRY_BASE_DELAY
         last_exc: Exception = CloyApiError("No attempts made", 0)
-        for attempt in range(_MAX_RETRIES + 1):
+        for attempt in range(MAX_RETRIES + 1):
             try:
                 resp = self._http.request(method, url, json=body, params=params, headers=extra_headers)
             except httpx.TimeoutException as e:
@@ -402,11 +416,11 @@ class CloyClient:
             if resp.status_code == 429:
                 self._emit("rate_limited", {"method": method, "path": path, "status": resp.status_code})
 
-            if resp.status_code not in _RETRY_STATUSES:
+            if resp.status_code not in RETRY_STATUSES:
                 break  # success or non-retryable error
 
-            if attempt == _MAX_RETRIES:
-                last_exc = CloyApiError(f"Server error after {_MAX_RETRIES} retries", resp.status_code, {})
+            if attempt == MAX_RETRIES:
+                last_exc = CloyApiError(f"Server error after {MAX_RETRIES} retries", resp.status_code, {})
 
                 self._emit("error", {"method": method, "path": path, "status": resp.status_code, "attempts": attempt + 1})
                 break
@@ -425,10 +439,11 @@ class CloyClient:
                 self._on_response(method, path, resp.status_code, time.monotonic() - start, self._last_request_id)
             raise last_exc
 
-        try:
-            data = resp.json()
-        except Exception:
-            data = {"detail": resp.text}
+        data = parse_response_json(
+            resp,
+            include_text_detail=True,
+            error_factory=CloyApiError,
+        )
 
         if self._on_response:
             self._on_response(method, path, resp.status_code, time.monotonic() - start, self._last_request_id)
@@ -446,7 +461,7 @@ class CloyClient:
             self._emit("error", {"method": method, "path": path, "status": resp.status_code, "error": str(err)})
             raise err
 
-        return data  # type: ignore[return-value]
+        return data
 
     @property
     def last_request_id(self) -> str:
@@ -573,8 +588,8 @@ class CloyClient:
         callback_url: Optional[str] = None,
         metadata: Optional[dict[str, Any]] = None,
         on_progress: Optional[Callable[[RunStatus], None]] = None,
-        poll_interval: float = POLL_INTERVAL,
-        max_wait: float = MAX_POLL_SECONDS,
+        poll_interval: Optional[float] = None,
+        max_wait: Optional[float] = None,
     ) -> RunResult:
         """
         Start a scan and poll until completion. Blocks the calling thread.
@@ -607,14 +622,33 @@ class CloyClient:
         if not run_id:
             raise CloyApiError("Failed to get runId from start_run response", 0, start_resp)
 
+        effective_poll = poll_interval if poll_interval is not None else self._poll_interval
+        effective_max = max_wait if max_wait is not None else self._max_wait
+
         try:
-            return self.wait_run_via_events(run_id, on_progress=on_progress, max_wait=self._max_wait)
-        except CloyApiError:
-            pass
+            return self.wait_run_via_events(run_id, on_progress=on_progress, max_wait=effective_max)
+        except CloyApiError as err:
+            if _TERMINAL_RUN_STATUS_RE.search(err.message):
+                raise
+            reason = err.message
+            self._emit(
+                "retry",
+                {
+                    "method": "GET",
+                    "path": f"/runs/{run_id}/events",
+                    "reason": "sse_unavailable",
+                    "error": reason,
+                },
+            )
+            logger.warning(
+                "[cloy-sdk] SSE wait failed for run %s; continuing via polling: %s",
+                run_id,
+                reason,
+            )
 
         start_time = time.monotonic()
-        poll_interval_current = max(self._poll_interval, POLL_INTERVAL_MIN)
-        while time.monotonic() - start_time < self._max_wait:
+        poll_interval_current = max(effective_poll, POLL_INTERVAL_MIN)
+        while time.monotonic() - start_time < effective_max:
             time.sleep(poll_interval_current)
             status = self.get_run_status(run_id)
             if on_progress:
@@ -633,10 +667,10 @@ class CloyClient:
             if status.status in ("running", "pending"):
                 poll_interval_current = min(poll_interval_current + 0.5, POLL_INTERVAL_MAX)
             else:
-                poll_interval_current = max(self._poll_interval, POLL_INTERVAL_MIN)
+                poll_interval_current = max(effective_poll, POLL_INTERVAL_MIN)
 
         raise CloyApiError(
-            f"Pipeline run {run_id} timed out after {self._max_wait}s (client-side)",
+            f"Pipeline run {run_id} timed out after {effective_max}s (client-side)",
             0,
         )
 
@@ -1054,7 +1088,7 @@ class AsyncCloyClient:
             base_url=self._base_url,
             headers={
                 **auth_headers,
-                "User-Agent": f"cloy-sdk-python/{SDK_VERSION}",
+                "User-Agent": USER_AGENT,
             },
             timeout=self._timeout,
         )
@@ -1077,18 +1111,41 @@ class AsyncCloyClient:
     # =========================================================================
 
     def on(self, event: SdkEventType, handler: SdkEventHandler) -> None:
+        """Register an SDK event handler (async client).
+
+        Args:
+            event: Event type to listen for.
+            handler: Callable receiving ``{"type": event, "data": ...}``.
+        """
         self._event_handlers.setdefault(event, []).append(handler)
 
     def off(self, event: SdkEventType, handler: SdkEventHandler) -> None:
+        """Unregister a previously registered event handler.
+
+        Args:
+            event: Event type the handler was registered for.
+            handler: The handler to remove.
+        """
         self._event_handlers.get(event, []).remove(handler)
 
     def _emit(self, event: SdkEventType, data: dict[str, Any]) -> None:
+        """Dispatch an SDK event to registered handlers.
+
+        Args:
+            event: Event type (``AsyncCloyClient.on`` / ``_request``).
+            data: Event payload dict.
+        """
         payload: dict[str, Any] = {"type": event, "data": data}
         for handler in self._event_handlers.get(event, []):
             try:
                 handler(payload)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.error(
+                    "[cloy-sdk] SdkEventHandler for %r raised: %s",
+                    event,
+                    exc,
+                    exc_info=True,
+                )
 
     async def _request(
         self,
@@ -1105,7 +1162,7 @@ class AsyncCloyClient:
             "X-Cloy-Request-Id": req_id,
         }
         self._last_request_id = req_id
-        if method in _IDEMPOTENT_METHODS:
+        if method in IDEMPOTENT_METHODS:
             extra_headers["Idempotency-Key"] = idempotency_key or secrets.token_urlsafe(24)
 
         request_data: dict[str, Any] = {
@@ -1117,10 +1174,10 @@ class AsyncCloyClient:
             self._on_request(method, path, extra_headers)
         start = time.monotonic()
 
-        delay = _RETRY_BASE_DELAY
+        delay = RETRY_BASE_DELAY
         last_exc: Exception = CloyApiError("No attempts made", 0)
-        resp = None
-        for attempt in range(_MAX_RETRIES + 1):
+        resp: httpx.Response | None = None
+        for attempt in range(MAX_RETRIES + 1):
             try:
                 resp = await self._http.request(method, url, json=body, params=params, headers=extra_headers)
             except httpx.TimeoutException as e:
@@ -1133,11 +1190,15 @@ class AsyncCloyClient:
             if resp.status_code == 429:
                 self._emit("rate_limited", {"method": method, "path": path, "status": resp.status_code})
 
-            if resp.status_code not in _RETRY_STATUSES:
+            if resp.status_code not in RETRY_STATUSES:
                 break
 
-            if attempt == _MAX_RETRIES:
-                last_exc = CloyApiError(f"Server error after {_MAX_RETRIES} retries (request_id: {req_id})", resp.status_code, {})
+            if attempt == MAX_RETRIES:
+                last_exc = CloyApiError(
+                    f"Server error after {MAX_RETRIES} retries (request_id: {req_id})",
+                    resp.status_code,
+                    {},
+                )
                 self._emit("error", {"method": method, "path": path, "status": resp.status_code, "attempts": attempt + 1})
                 if self._on_response:
                     self._on_response(method, path, resp.status_code, time.monotonic() - start, self._last_request_id)
@@ -1152,14 +1213,18 @@ class AsyncCloyClient:
                 delay = min(delay * 2, 60.0)
             await _asyncio.sleep(delay)
         else:
-            if self._on_response:
+            if resp is not None and self._on_response:
                 self._on_response(method, path, resp.status_code, time.monotonic() - start, self._last_request_id)
             raise last_exc
 
-        try:
-            data = resp.json()  # type: ignore[possibly-undefined]
-        except Exception:
-            data = {"detail": resp.text}
+        if resp is None:
+            raise last_exc
+
+        data = parse_response_json(
+            resp,
+            include_text_detail=True,
+            error_factory=CloyApiError,
+        )
 
         if self._on_response:
             self._on_response(method, path, resp.status_code, time.monotonic() - start, self._last_request_id)
@@ -1172,7 +1237,7 @@ class AsyncCloyClient:
             self._emit("error", {"method": method, "path": path, "status": resp.status_code, "error": str(exc)})
             raise exc
 
-        return data  # type: ignore[return-value]
+        return data
 
     @property
     def last_request_id(self) -> str:
@@ -1296,8 +1361,9 @@ class AsyncCloyClient:
     ) -> RunResult:
         """Start a scan and poll until completion (async).
 
-        Tries SSE-based event streaming first; falls back to polling
-        if the SSE connection is not available.
+        Tries SSE-based event streaming first; continues via polling when
+        the SSE connection is unavailable (emits ``retry`` + logs a warning).
+        Terminal run failures from SSE are re-raised without polling.
 
         Args:
             persona: Agent persona for the scan.
@@ -1325,8 +1391,24 @@ class AsyncCloyClient:
 
         try:
             return await self.wait_run_via_events(run_id, on_progress=on_progress, max_wait=effective_max)
-        except CloyApiError:
-            pass
+        except CloyApiError as err:
+            if _TERMINAL_RUN_STATUS_RE.search(err.message):
+                raise
+            reason = err.message
+            self._emit(
+                "retry",
+                {
+                    "method": "GET",
+                    "path": f"/runs/{run_id}/events",
+                    "reason": "sse_unavailable",
+                    "error": reason,
+                },
+            )
+            logger.warning(
+                "[cloy-sdk] SSE wait failed for run %s; continuing via polling: %s",
+                run_id,
+                reason,
+            )
 
         start_time = asyncio.get_event_loop().time()
         poll_interval_current = max(effective_poll, POLL_INTERVAL_MIN)
@@ -1338,7 +1420,11 @@ class AsyncCloyClient:
             if status.status == "completed":
                 return await self.get_run_results(run_id)
             if status.status in ("failed", "cancelled", "timeout"):
-                raise CloyApiError(f"Run {run_id} ended: {status.status}", 0, status)
+                raise CloyApiError(
+                    f"Pipeline run {run_id} ended with status: {status.status}",
+                    0,
+                    status,
+                )
             if status.status in ("running", "pending"):
                 poll_interval_current = min(poll_interval_current + 0.5, POLL_INTERVAL_MAX)
             else:

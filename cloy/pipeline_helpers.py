@@ -68,13 +68,11 @@ def normalize_pipeline_run_body(
     effective_scan = scan_type
     effective_pipeline_run = pipeline_run_type
 
-    # Legacy alias: run_type often meant scan depth.
-    legacy = run_type
-    if legacy:
-        if legacy in _SCAN_TYPES:
-            effective_scan = effective_scan or legacy
-        elif legacy in _PIPELINE_RUN_TYPES:
-            effective_pipeline_run = effective_pipeline_run or legacy
+    if run_type:
+        if run_type in _SCAN_TYPES:
+            effective_scan = effective_scan or run_type
+        elif run_type in _PIPELINE_RUN_TYPES:
+            effective_pipeline_run = effective_pipeline_run or run_type
 
     if effective_scan and "scanType" not in meta:
         meta["scanType"] = effective_scan
