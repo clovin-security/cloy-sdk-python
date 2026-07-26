@@ -108,7 +108,7 @@ class SiemClient:
         headers = {
             **build_auth_headers(api_key=self._api_key, bearer_token=self._bearer_token),
             "Content-Type": "application/json",
-            "User-Agent": "cloy-sdk-python/2.0.0",
+            "User-Agent": "cloy-sdk-python/1.0.0",
         }
         with httpx.Client(timeout=self._timeout) as client:
             try:

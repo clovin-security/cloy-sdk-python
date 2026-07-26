@@ -75,7 +75,7 @@ class McpSessionClient:
         auth_headers = build_auth_headers(api_key=api_key, bearer_token=bearer_token)
         self._http = httpx.Client(
             base_url=self._base,
-            headers={**auth_headers, "User-Agent": "cloy-sdk-python/2.0.0"},
+            headers={**auth_headers, "User-Agent": "cloy-sdk-python/1.0.0"},
             timeout=self._timeout,
         )
 

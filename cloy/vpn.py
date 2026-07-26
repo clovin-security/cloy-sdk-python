@@ -13,7 +13,7 @@ Usage:
 
 Note:
     Base path: /api/v1/integrations/vpn/
-    Auth:       Authorization: Bearer <token>
+    Auth:       Authorization: Bearer <token> or X-Cloy-Api-Key for pipeline keys
     Tier:       ENTERPRISE required for credentials and connect
     All POST requests include an Idempotency-Key header
     to prevent duplicate execution on network retry.
@@ -30,11 +30,10 @@ from typing import Any, Callable, Optional
 
 import httpx
 
+from .auth import build_auth_headers
+from .constants import DEFAULT_BASE_URL, DEFAULT_TIMEOUT, USER_AGENT
 from .exceptions import VpnApiError
 
-DEFAULT_BASE_URL = "https://api.clovinsec.com"
-DEFAULT_TIMEOUT = 30.0
-SDK_VERSION = "2.0.0"
 BASE_PATH = "/api/v1/integrations/vpn"
 
 _RETRY_STATUSES = {429, 503, 502, 504}
@@ -156,6 +155,7 @@ class VpnClient:
     def __init__(
         self,
         bearer_token: Optional[str] = None,
+        api_key: Optional[str] = None,
         base_url: Optional[str] = None,
         timeout: float = DEFAULT_TIMEOUT,
         on_request: Optional[Callable[[str, str, dict[str, str]], None]] = None,
@@ -166,6 +166,8 @@ class VpnClient:
         Args:
             bearer_token: JWT bearer token for authentication. Can also be set
                 via the ``CLOY_BEARER_TOKEN`` environment variable.
+            api_key: Pipeline API key (``cloy_live_*`` / ``cloy_sk_*``). Can also
+                be set via ``CLOY_API_KEY``.
             base_url: Base URL for the Cloy API. Defaults to
                 ``https://api.clovinsec.com``. Can also be set via
                 ``CLOY_BASE_URL``.
@@ -176,12 +178,17 @@ class VpnClient:
                 called after each response.
 
         Raises:
-            ValueError: If bearer_token is not provided.
+            ValueError: If neither bearer_token nor api_key is provided.
         """
         token = bearer_token or os.environ.get("CLOY_BEARER_TOKEN", "")
-        if not token:
-            raise ValueError("bearer_token is required. Set CLOY_BEARER_TOKEN env var or pass bearer_token=")
-        self._token = token
+        key = api_key or os.environ.get("CLOY_API_KEY", "")
+        if not token and not key:
+            raise ValueError(
+                "bearer_token or api_key is required. "
+                "Set CLOY_BEARER_TOKEN / CLOY_API_KEY or pass credentials explicitly."
+            )
+        self._api_key = key.strip() or None
+        self._token = token.strip() or None
         self._base_url = (base_url or os.environ.get("CLOY_BASE_URL", DEFAULT_BASE_URL)).rstrip("/")
         self._timeout = timeout
         self._on_request = on_request
@@ -190,8 +197,8 @@ class VpnClient:
         self._http = httpx.Client(
             base_url=self._base_url,
             headers={
-                "Authorization": f"Bearer {self._token}",
-                "User-Agent": f"cloy-sdk-python/{SDK_VERSION}",
+                **build_auth_headers(api_key=self._api_key, bearer_token=self._token),
+                "User-Agent": USER_AGENT,
             },
             timeout=self._timeout,
         )

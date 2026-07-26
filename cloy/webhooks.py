@@ -114,7 +114,7 @@ class WebhooksClient:
             base_url=self._base,
             headers={
                 **auth_headers,
-                "User-Agent": "cloy-sdk-python/2.0.0",
+                "User-Agent": "cloy-sdk-python/1.0.0",
             },
             timeout=self._timeout,
         )

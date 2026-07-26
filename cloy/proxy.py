@@ -60,7 +60,7 @@ RING_BUFFER_MAX = 500
 RECONNECT_BASE_S = 1.0
 RECONNECT_MAX_S = 30.0
 RECONNECT_MAX_ATTEMPTS = 10
-SDK_VERSION = "2.0.0"
+SDK_VERSION = "1.0.0"
 
 STRIP_HEADERS = frozenset({
     "authorization", "cookie", "set-cookie", "x-api-key",

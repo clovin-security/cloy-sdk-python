@@ -17,7 +17,7 @@ Constants:
 
 from __future__ import annotations
 
-SDK_VERSION = "2.0.0"
+SDK_VERSION = "2.0.1"
 USER_AGENT = f"cloy-sdk-python/{SDK_VERSION}"
 
 DEFAULT_BASE_URL = "https://api.clovinsec.com"

@@ -13,7 +13,7 @@ Usage:
 
 Note:
     Base path: /api/v1/integrations/extensions/
-    Auth:       Authorization: Bearer <token>
+    Auth:       Authorization: Bearer <token> or X-Cloy-Api-Key for pipeline keys
     Tier:       PRO required for session creation and agent runs
     All POST requests include an Idempotency-Key header
     to prevent duplicate execution on network retry.
@@ -145,6 +145,7 @@ class ExtensionsClient:
     def __init__(
         self,
         bearer_token: Optional[str] = None,
+        api_key: Optional[str] = None,
         base_url: Optional[str] = None,
         timeout: float = DEFAULT_TIMEOUT,
         on_request: Optional[Callable[[str, str, dict[str, str]], None]] = None,
@@ -155,6 +156,8 @@ class ExtensionsClient:
         Args:
             bearer_token: JWT bearer token for authentication. Can also be set
                 via the ``CLOY_BEARER_TOKEN`` environment variable.
+            api_key: Pipeline API key (``cloy_live_*`` / ``cloy_sk_*``). Can also
+                be set via ``CLOY_API_KEY``.
             base_url: Base URL for the Cloy API. Defaults to
                 ``https://api.clovinsec.com``. Can also be set via
                 ``CLOY_BASE_URL``.
@@ -165,12 +168,17 @@ class ExtensionsClient:
                 called after each response.
 
         Raises:
-            ValueError: If bearer_token is not provided.
+            ValueError: If neither bearer_token nor api_key is provided.
         """
         token = bearer_token or os.environ.get("CLOY_BEARER_TOKEN", "")
-        if not token:
-            raise ValueError("bearer_token is required. Set CLOY_BEARER_TOKEN env var or pass bearer_token=")
-        self._token = token
+        key = api_key or os.environ.get("CLOY_API_KEY", "")
+        if not token and not key:
+            raise ValueError(
+                "bearer_token or api_key is required. "
+                "Set CLOY_BEARER_TOKEN / CLOY_API_KEY or pass credentials explicitly."
+            )
+        self._api_key = key.strip() or None
+        self._token = token.strip() or None
         self._base_url = (base_url or os.environ.get("CLOY_BASE_URL", DEFAULT_BASE_URL)).rstrip("/")
         self._timeout = timeout
         self._on_request = on_request
@@ -179,7 +187,7 @@ class ExtensionsClient:
         self._http = httpx.Client(
             base_url=self._base_url,
             headers={
-                **build_auth_headers(bearer_token=self._token),
+                **build_auth_headers(api_key=self._api_key, bearer_token=self._token),
                 "User-Agent": USER_AGENT,
             },
             timeout=self._timeout,
@@ -196,8 +204,11 @@ class ExtensionsClient:
         Args:
             token: New bearer token to use.
         """
-        self._token = token
-        self._http.headers.update(build_auth_headers(bearer_token=token))
+        self._token = token.strip()
+        self._api_key = None
+        for header in ("Authorization", "X-Cloy-Api-Key"):
+            self._http.headers.pop(header, None)
+        self._http.headers.update(build_auth_headers(bearer_token=self._token))
 
     def close(self) -> None:
         """Close the underlying httpx client and release resources."""
@@ -439,7 +450,7 @@ class ExtensionsClient:
         Returns:
             dict with operation result.
         """
-        body: dict[str, Any] = {"timestamp": timestamp}
+        body: dict[str, Any] = {"sessionId": session_id, "timestamp": timestamp}
         if memory_usage_mb is not None:
             body["memoryUsageMb"] = memory_usage_mb
         if active_scans is not None:
@@ -450,7 +461,7 @@ class ExtensionsClient:
             body["idleSeconds"] = idle_seconds
         if network_latency_ms is not None:
             body["networkLatencyMs"] = network_latency_ms
-        resp = self._request("POST", f"/sessions/{session_id}/heartbeat", body)
+        resp = self._request("POST", "/heartbeat", body)
         return resp.get("data", {})
 
     # =========================================================================
