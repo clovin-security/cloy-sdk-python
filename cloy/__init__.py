@@ -88,6 +88,7 @@ from .collaboration import CollaborationClient, CollaborationApiError
 from .siem import SiemClient, SiemApiError
 from .llm_providers import LlmProvidersClient, LlmProvidersApiError
 from .enterprise_infra import EnterpriseInfraClient, EnterpriseInfraApiError
+from .rasp import RaspSensorClient, RaspRegisterRequest
 from .exceptions import (
     CloyApiError,
     PipelineLimitExceededError,
@@ -155,6 +156,8 @@ __all__ = [
     "SiemClient",
     "LlmProvidersClient",
     "EnterpriseInfraClient",
+    "RaspSensorClient",
+    "RaspRegisterRequest",
     "SDK_VERSION",
     # Errors
     "CloyApiError",
