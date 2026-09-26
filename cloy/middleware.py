@@ -30,7 +30,7 @@ import logging
 import os
 import re
 import time
-from typing import Any, Awaitable, Callable, Mapping, TypeVar
+from typing import Awaitable, Callable, Mapping, TypeVar
 from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)

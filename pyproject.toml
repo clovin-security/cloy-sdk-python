@@ -59,7 +59,7 @@ strict = true
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
-# Unit suites for this package live under tests/ when present; hub suites may
-# also be invoked from CLOY/cloy-backend-tests separately.
-testpaths = ["tests"]
+# Unit suites moved to the CLOY test hub; keep package-local `tests/` for
+# package-only extras when present.
+testpaths = ["../../cloy-backend-tests/tests/sdk", "tests"]
 pythonpath = ["."]

@@ -2,8 +2,9 @@
 
 Responsibility:
     SDK client gateway that overrides provider base URLs to route through the
-    CLOY gateway proxy, authenticates with a tenant token, syncs policy with
-    TTL cache, batches events, and fails closed when the backend is unreachable.
+    CLOY gateway proxy, authenticates with a tenant JWT for control-plane
+    APIs, syncs policy with TTL cache, batches events, and fails closed when
+    the backend is unreachable.
 
 Usage:
     from cloy.gateway import ClientGateway
@@ -17,6 +18,11 @@ Note:
     Token is stored in memory only and never logged. All client-side code
     fails closed when it cannot reach the backend — cached policy is enforced,
     and if no cache exists the default is DENY for outbound AI calls.
+
+    Auth contract (current backend):
+      - /api/v1/gateway/client/* → Authorization: Bearer <JWT>
+      - /gateway/proxy/* → Cloy-Gateway-Key (CLOY_GATEWAY_PROXY_API_KEY)
+      - client_token from register is session material, not a JWT replacement
 """
 
 from __future__ import annotations
@@ -24,25 +30,100 @@ from __future__ import annotations
 import logging
 import os
 import time
-from typing import Any, Dict, List, Optional
+import uuid
+from typing import Any, Dict, List, Mapping, Optional
 
 import httpx
 
 from ..constants import DEFAULT_BASE_URL, DEFAULT_TIMEOUT
+from ..entitlements import (
+    format_entitlement_http_error,
+    format_monitor_only_message,
+)
+from ..proxy_identity import merge_proxy_identity_headers
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_POLICY_TTL = 300
 _EVENT_BATCH_SIZE = 50
 _EVENT_FLUSH_INTERVAL = 30.0
+_MAX_QUEUED_EVENTS = 500
+
+_STATUS_HINTS = {
+    401: "Unauthorized — valid JWT required for gateway client APIs",
+    403: "Forbidden — permission or feature flag denied (fail-closed)",
+    404: "Not found — session or resource missing",
+    409: "Conflict — resource state conflict",
+    422: "Unprocessable entity — check session_id and request schema",
+}
 
 
 class GatewayApiError(Exception):
     """Raised when the gateway API returns an error response."""
 
-    def __init__(self, message: str, status_code: int = 0) -> None:
+    def __init__(
+        self,
+        message: str,
+        status_code: int = 0,
+        missing_module: Optional[str] = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.missing_module = missing_module
+
+
+def enrich_client_event(
+    event: Mapping[str, Any],
+    session_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Enrich a client DLP event for backend RASP forward (event_id/verdict/data_classes).
+
+    Tenant is auth-scoped (MUST §12) — strip any client tenant override.
+    """
+    findings = event.get("evidence") if isinstance(event.get("evidence"), list) else []
+    safe_findings: List[Dict[str, Any]] = []
+    for finding in findings:
+        if not isinstance(finding, dict):
+            continue
+        safe = {k: v for k, v in finding.items() if k != "value"}
+        safe_findings.append(safe)
+    data_classes = sorted(
+        {
+            str(f.get("subtype") or f.get("type") or "").strip()
+            for f in safe_findings
+            if f.get("subtype") or f.get("type")
+        }
+    )
+    decision = str(event.get("decision") or event.get("verdict") or "allow").lower()
+    context: Dict[str, Any] = {}
+    for key in ("input", "output"):
+        blob = event.get(key)
+        if isinstance(blob, dict) and isinstance(blob.get("context"), dict):
+            context = blob["context"]
+            break
+    enriched = dict(event)
+    enriched["event_id"] = str(event.get("event_id") or uuid.uuid4().hex)[:128]
+    enriched["timestamp"] = event.get("timestamp") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    if session_id and not enriched.get("session_id"):
+        enriched["session_id"] = session_id
+    enriched["decision"] = decision
+    enriched["verdict"] = str(event.get("verdict") or decision).lower()
+    enriched["action_taken"] = str(event.get("action_taken") or decision).lower()
+    enriched["channel"] = str(
+        event.get("channel") or context.get("channel") or event.get("event_type") or "sdk"
+    )[:64]
+    if not enriched.get("data_classes"):
+        enriched["data_classes"] = data_classes
+    enriched["evidence"] = safe_findings
+    enriched.pop("tenant_id", None)
+    enriched.pop("tenantId", None)
+    meta = enriched.get("metadata")
+    if isinstance(meta, dict):
+        clean_meta = dict(meta)
+        clean_meta.pop("tenant_id", None)
+        clean_meta.pop("tenantId", None)
+        enriched["metadata"] = clean_meta
+    return enriched
 
 
 class ClientGateway:
@@ -50,7 +131,8 @@ class ClientGateway:
 
     Reads configuration from environment variables:
         CLOY_GATEWAY_BASE_URL — Gateway API base URL (default: DEFAULT_BASE_URL).
-        CLOY_GATEWAY_TOKEN — Tenant gateway token for authentication.
+        CLOY_GATEWAY_TOKEN — Tenant JWT for /api/v1/gateway/client/* auth.
+        CLOY_GATEWAY_PROXY_API_KEY — Key for /gateway/proxy Cloy-Gateway-Key.
         CLOY_GATEWAY_MODEL_ALLOWLIST — Comma-separated allowed model IDs.
         CLOY_GATEWAY_POLICY_TTL — Policy cache TTL in seconds (default: 300).
     """
@@ -61,20 +143,38 @@ class ClientGateway:
         token: Optional[str] = None,
         model_allowlist: Optional[List[str]] = None,
         policy_ttl: Optional[int] = None,
+        proxy_api_key: Optional[str] = None,
+        identity: Optional[Mapping[str, Any]] = None,
     ) -> None:
         self._baseUrl = (base_url or os.getenv("CLOY_GATEWAY_BASE_URL") or DEFAULT_BASE_URL).rstrip("/")
         self._token = token or os.getenv("CLOY_GATEWAY_TOKEN", "")
+        self._proxyKey = (
+            proxy_api_key
+            or os.getenv("CLOY_GATEWAY_PROXY_API_KEY", "")
+            or self._token
+        )
         allowlistEnv = os.getenv("CLOY_GATEWAY_MODEL_ALLOWLIST", "")
         self._modelAllowlist = model_allowlist or (
             [m.strip() for m in allowlistEnv.split(",") if m.strip()] if allowlistEnv else []
         )
         self._policyTtl = policy_ttl or int(os.getenv("CLOY_GATEWAY_POLICY_TTL", str(_DEFAULT_POLICY_TTL)))
         self._sessionId: Optional[str] = None
+        self._clientToken: str = ""
+        # Fail-closed: GenAI session DLP enforce only when backend says entitled:true.
+        self._entitled: bool = False
         self._policyCache: Optional[Dict[str, Any]] = None
         self._policyCachedAt: float = 0.0
         self._eventBatch: List[Dict[str, Any]] = []
         self._lastFlush: float = time.monotonic()
         self._client: Optional[httpx.AsyncClient] = None
+        self._identity: Optional[Dict[str, Any]] = dict(identity) if identity else None
+
+    def set_identity(self, identity: Optional[Mapping[str, Any]]) -> None:
+        """Replace or clear identity context used on proxy calls."""
+        self._identity = dict(identity) if identity else None
+
+    def get_identity(self) -> Optional[Dict[str, Any]]:
+        return self._identity
 
     def _getHttpClient(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
@@ -82,16 +182,59 @@ class ClientGateway:
         return self._client
 
     def _authHeaders(self) -> Dict[str, str]:
+        """JWT Bearer for /api/v1/gateway/client/* (getCurrentUser)."""
         headers: Dict[str, str] = {"Content-Type": "application/json"}
         if self._token:
             headers["Authorization"] = f"Bearer {self._token}"
         return headers
 
     def _gatewayKeyHeaders(self) -> Dict[str, str]:
+        """Cloy-Gateway-Key for /gateway/proxy (env proxy key, not client_token)."""
         headers: Dict[str, str] = {"Content-Type": "application/json"}
-        if self._token:
-            headers["Cloy-Gateway-Key"] = self._token
+        key = self._proxyKey or self._token
+        if key:
+            headers["Cloy-Gateway-Key"] = key
         return headers
+
+    def _applyEntitled(self, data: Optional[Dict[str, Any]]) -> None:
+        """Apply SKU entitlement — absent/false → not entitled (fail-closed).
+
+        ``entitled:false`` means genai_session_dlp is monitor-only.
+        """
+        if not isinstance(data, dict):
+            self._entitled = False
+            return
+        if data.get("entitled") is True:
+            self._entitled = True
+        else:
+            # Explicit false OR missing flag → monitor-only / not entitled.
+            self._entitled = False
+            if "entitled" in data:
+                logger.info("ClientGateway: %s", format_monitor_only_message())
+
+    def isEntitled(self) -> bool:
+        """Return True only when the backend has confirmed entitled:true."""
+        return self._entitled is True
+
+    def enforcement_label(self) -> str:
+        """Effective enforcement — entitled=false always stays monitor-only."""
+        return "enforce" if self.isEntitled() else "monitor"
+
+    def _raiseHttpError(self, resp: httpx.Response, action: str) -> None:
+        """Map HTTP status codes to GatewayApiError with modular module hints."""
+        if resp.is_success:
+            return
+        body: Any = None
+        try:
+            body = resp.json()
+        except (ValueError, TypeError):
+            body = {"detail": (resp.text or "")[:200]}
+        message, missing = format_entitlement_http_error(
+            resp.status_code, action, body, _STATUS_HINTS
+        )
+        if missing:
+            logger.warning("ClientGateway: %s", message)
+        raise GatewayApiError(message, resp.status_code, missing_module=missing)
 
     def getProxyBaseUrl(self, provider: str) -> str:
         """Return the gateway proxy URL for a provider.
@@ -150,18 +293,23 @@ class ClientGateway:
                 json=body,
                 headers=self._authHeaders(),
             )
-            resp.raise_for_status()
+            self._raiseHttpError(resp, "Registration")
             data = resp.json()
             self._sessionId = data.get("session_id")
+            # Opaque client_token is session material — do not replace JWT Bearer.
             if data.get("client_token"):
-                self._token = data["client_token"]
-            # Cache the initial policy bundle.
-            self._policyCache = data
-            self._policyCachedAt = time.monotonic()
+                self._clientToken = str(data["client_token"])
+            # Register response is not a policy bundle unless policies are present.
+            if isinstance(data.get("policies"), list):
+                self._policyCache = data
+                self._policyCachedAt = time.monotonic()
+            self._applyEntitled(data)
             return data
+        except GatewayApiError:
+            raise
         except httpx.HTTPError as exc:
             logger.error("ClientGateway.register failed: %s", exc)
-            raise GatewayApiError(f"Registration failed: {exc}", getattr(exc, "response", None) and exc.response.status_code or 0) from exc
+            raise GatewayApiError(f"Registration failed: {exc}", 0) from exc
 
     async def getPolicy(self) -> Dict[str, Any]:
         """Fetch and cache the policy bundle. Fail-closed if backend unreachable.
@@ -175,24 +323,42 @@ class ClientGateway:
         if not self.isPolicyStale():
             return self._policyCache or {}
 
+        if not self._sessionId:
+            raise GatewayApiError(
+                "No active session — call register() first (session_id required)",
+                422,
+            )
+
         client = self._getHttpClient()
-        params = {"session_id": self._sessionId} if self._sessionId else {}
+        params = {"session_id": self._sessionId}
         try:
             resp = await client.get(
                 f"{self._baseUrl}/api/v1/gateway/client/policy",
                 params=params,
                 headers=self._authHeaders(),
             )
-            resp.raise_for_status()
+            self._raiseHttpError(resp, "Policy sync")
             data = resp.json()
             self._policyCache = data
             self._policyCachedAt = time.monotonic()
+            self._applyEntitled(data)
             return data
+        except GatewayApiError as exc:
+            if self._policyCache is not None and exc.status_code not in (401, 403):
+                logger.warning(
+                    "ClientGateway.getPolicy failed (%s) — using cache",
+                    exc.status_code,
+                )
+                return self._policyCache
+            raise
         except httpx.HTTPError as exc:
-            logger.warning("ClientGateway.getPolicy failed: %s — using cache=%s", exc, self._policyCache is not None)
+            logger.warning(
+                "ClientGateway.getPolicy failed: %s — using cache=%s",
+                exc,
+                self._policyCache is not None,
+            )
             if self._policyCache is not None:
                 return self._policyCache
-            # Fail-closed: no cache and cannot reach backend.
             raise GatewayApiError(f"Policy sync failed and no cache available: {exc}") from exc
 
     async def uploadEvents(self, events: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -206,17 +372,27 @@ class ClientGateway:
         """
         if not events:
             return {"accepted": 0, "emitted": 0}
+        if not self._sessionId:
+            raise GatewayApiError(
+                "No active session — call register() first (session_id required)",
+                422,
+            )
         client = self._getHttpClient()
-        body = {"session_id": self._sessionId, "events": events}
+        enriched = [enrich_client_event(evt, self._sessionId) for evt in events]
+        body = {"session_id": self._sessionId, "events": enriched}
         try:
             resp = await client.post(
                 f"{self._baseUrl}/api/v1/gateway/client/events",
                 json=body,
-                params={"session_id": self._sessionId} if self._sessionId else {},
+                params={"session_id": self._sessionId},
                 headers=self._authHeaders(),
             )
-            resp.raise_for_status()
-            return resp.json()
+            self._raiseHttpError(resp, "Event upload")
+            data = resp.json()
+            self._applyEntitled(data)
+            return data
+        except GatewayApiError:
+            raise
         except httpx.HTTPError as exc:
             logger.error("ClientGateway.uploadEvents failed: %s", exc)
             raise GatewayApiError(f"Event upload failed: {exc}") from exc
@@ -228,7 +404,7 @@ class ClientGateway:
             Response dict with session_id and last_seen_at.
         """
         if not self._sessionId:
-            raise GatewayApiError("No active session — call register() first")
+            raise GatewayApiError("No active session — call register() first", 422)
         client = self._getHttpClient()
         try:
             resp = await client.post(
@@ -236,8 +412,10 @@ class ClientGateway:
                 params={"session_id": self._sessionId},
                 headers=self._authHeaders(),
             )
-            resp.raise_for_status()
+            self._raiseHttpError(resp, "Heartbeat")
             return resp.json()
+        except GatewayApiError:
+            raise
         except httpx.HTTPError as exc:
             logger.error("ClientGateway.heartbeat failed: %s", exc)
             raise GatewayApiError(f"Heartbeat failed: {exc}") from exc
@@ -268,14 +446,31 @@ class ClientGateway:
         # Fail-closed: check policy before forwarding.
         policy = self.getCachedPolicy()
         if policy is None:
-            # Try to refresh policy.
             try:
                 await self.getPolicy()
             except GatewayApiError:
-                raise GatewayApiError("Cannot reach gateway and no cached policy — failing closed (DENY)")
+                raise GatewayApiError(
+                    "Cannot reach gateway and no cached policy — failing closed (DENY)"
+                )
 
         url = f"{self.getProxyBaseUrl(provider)}/{path}"
-        reqHeaders = {**self._gatewayKeyHeaders(), **(headers or {})}
+        base_headers = {**self._gatewayKeyHeaders(), **(headers or {})}
+        identity = self._identity or {}
+        reqHeaders = merge_proxy_identity_headers(
+            base_headers,
+            workload_id=str(identity.get("workload_id") or identity.get("workloadId") or ""),
+            lease_id=identity.get("lease_id") or identity.get("leaseId"),
+            attestation=(
+                identity.get("attestation")
+                if isinstance(identity.get("attestation"), Mapping)
+                else None
+            ),
+            nonce=identity.get("nonce"),
+            scope=identity.get("scope"),
+            agent_id=identity.get("agent_id") or identity.get("agentId"),
+            run_id=identity.get("run_id") or identity.get("runId"),
+            trace_id=identity.get("trace_id") or identity.get("traceId"),
+        )
         client = self._getHttpClient()
         try:
             resp = await client.request(
@@ -290,16 +485,21 @@ class ClientGateway:
             raise GatewayApiError(f"Proxy request failed: {exc}") from exc
 
     def queueEvent(self, event: Dict[str, Any]) -> None:
-        """Queue an event for batch upload. Flushes immediately on BLOCK/WARN.
+        """Queue an event for batch upload. Urgent on BLOCK/WARN/REDACT.
 
         Args:
             event: Client event payload dict.
         """
-        self._eventBatch.append(event)
-        decision = str(event.get("decision", "")).lower()
-        if decision in ("block", "warn"):
-            # Immediate flush for urgent events — caller should call flushEvents().
-            logger.debug("ClientGateway.queueEvent — urgent event queued, flush recommended")
+        enriched = enrich_client_event(event, self._sessionId)
+        self._eventBatch.append(enriched)
+        if len(self._eventBatch) > _MAX_QUEUED_EVENTS:
+            overflow = len(self._eventBatch) - _MAX_QUEUED_EVENTS
+            del self._eventBatch[:overflow]
+        decision = str(enriched.get("decision", "")).lower()
+        if decision in ("block", "warn", "redact"):
+            logger.debug(
+                "ClientGateway.queueEvent — urgent DLP verdict queued, flush recommended"
+            )
 
     async def flushEvents(self) -> Dict[str, Any]:
         """Flush queued events to the gateway.

@@ -88,7 +88,22 @@ from .collaboration import CollaborationClient, CollaborationApiError
 from .siem import SiemClient, SiemApiError
 from .llm_providers import LlmProvidersClient, LlmProvidersApiError
 from .enterprise_infra import EnterpriseInfraClient, EnterpriseInfraApiError
-from .rasp import RaspSensorClient, RaspRegisterRequest
+from .rasp import RaspSensorClient, RaspRegisterRequest, build_dlp_rasp_event, RaspApiError
+from .entitlements import (
+    ENTITLEMENT_MODULES,
+    normalize_entitlement_module,
+    extract_missing_module,
+    sanitize_entitlement_detail,
+    format_missing_module_message,
+    format_monitor_only_message,
+    format_entitlement_http_error,
+)
+from .proxy_identity import (
+    PROXY_IDENTITY_SCOPE,
+    PROXY_IDENTITY_REQUEST_SCHEMA,
+    build_proxy_identity_headers,
+    merge_proxy_identity_headers,
+)
 from .exceptions import (
     CloyApiError,
     PipelineLimitExceededError,
@@ -158,6 +173,19 @@ __all__ = [
     "EnterpriseInfraClient",
     "RaspSensorClient",
     "RaspRegisterRequest",
+    "RaspApiError",
+    "build_dlp_rasp_event",
+    "ENTITLEMENT_MODULES",
+    "normalize_entitlement_module",
+    "extract_missing_module",
+    "sanitize_entitlement_detail",
+    "format_missing_module_message",
+    "format_monitor_only_message",
+    "format_entitlement_http_error",
+    "PROXY_IDENTITY_SCOPE",
+    "PROXY_IDENTITY_REQUEST_SCHEMA",
+    "build_proxy_identity_headers",
+    "merge_proxy_identity_headers",
     "SDK_VERSION",
     # Errors
     "CloyApiError",

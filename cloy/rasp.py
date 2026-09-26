@@ -4,6 +4,10 @@ RaspSensorClient — thin RASP remote sensor transport (`/api/v1/rasp/*`).
 Register, telemetry ingest, policy fetch, and backend evaluate helpers for
 language-specific sensors and sidecars. Does not install in-process hooks.
 
+Event payloads follow backend ``rasp.schemas.RaspEvent`` (snake_case JSON).
+Extra top-level keys are rejected by the backend (``extra="forbid"``) — put
+SOC fields under ``metadata``.
+
 Usage:
     from cloy import RaspSensorClient
     sensor = RaspSensorClient(bearer_token="...", agent_token="...")
@@ -17,21 +21,37 @@ Usage:
 
 from __future__ import annotations
 
+import logging
+import time
+import uuid
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
 import httpx
 
 from .auth import build_auth_headers
 from .constants import DEFAULT_BASE_URL, DEFAULT_TIMEOUT, USER_AGENT
+from .entitlements import format_entitlement_http_error
 from .exceptions import CloyApiError
 
 BASE_PATH = "/api/v1/rasp"
+logger = logging.getLogger(__name__)
+
+_RASP_STATUS_HINTS = {
+    401: "Unauthorized — valid JWT required for RASP APIs",
+    403: "Forbidden — rasp module not entitled (fail-closed)",
+    404: "Not found — RASP resource missing",
+    422: "Unprocessable entity — check RASP request schema",
+}
 
 
 @dataclass
 class RaspRegisterRequest:
-    """Registration payload for POST /agents/register."""
+    """Registration payload for POST /agents/register.
+
+    ``tenant_id`` is accepted for API compat but never sent — tenant is
+    JWT-scoped only (MUST §12).
+    """
 
     agent_id: str
     application: str
@@ -41,6 +61,79 @@ class RaspRegisterRequest:
     mode: str = "monitor"
     tenant_id: str = ""
     metadata: Optional[dict[str, Any]] = None
+
+
+class RaspApiError(CloyApiError):
+    """RASP HTTP error with optional missing-module hint."""
+
+    def __init__(
+        self,
+        message: str,
+        status_code: int = 0,
+        missing_module: Optional[str] = None,
+        response: Any = None,
+    ) -> None:
+        super().__init__(message, status_code=status_code, response=response)
+        self.missing_module = missing_module
+
+
+def build_dlp_rasp_event(
+    *,
+    agent_id: str,
+    decision: str,
+    findings: Optional[list[Mapping[str, Any]]] = None,
+    channel: str = "unknown",
+    hook_point: str = "",
+    url: str = "",
+    site: str = "",
+    source: str = "endpoint_sensor",
+    mode: str = "monitor",
+    event_id: str = "",
+    metadata: Optional[Mapping[str, Any]] = None,
+) -> dict[str, Any]:
+    """Build a ``data_exfiltration`` RaspEvent from a local DLP verdict."""
+    decision_norm = str(decision or "allow").lower()
+    is_block = decision_norm in ("block", "redact")
+    safe_findings: list[dict[str, Any]] = []
+    for finding in findings or []:
+        if not isinstance(finding, Mapping):
+            continue
+        safe_findings.append({k: v for k, v in finding.items() if k != "value"})
+    data_classes = sorted(
+        {
+            str(f.get("subtype") or f.get("type") or "").strip()
+            for f in safe_findings
+            if f.get("subtype") or f.get("type")
+        }
+    )
+    meta: dict[str, Any] = {
+        "source": source,
+        "channel": str(channel or "unknown")[:64],
+        "action_taken": decision_norm,
+        "verdict": decision_norm,
+        "site": str(site or ""),
+        "enforcement": mode,
+        "data_classes": data_classes,
+        "findings": safe_findings[:20],
+    }
+    if metadata:
+        meta.update(dict(metadata))
+    # Tenant is JWT-scoped — never embed a client override in RASP metadata.
+    meta.pop("tenant_id", None)
+    meta.pop("tenantId", None)
+    return {
+        "event_id": str(event_id or uuid.uuid4().hex)[:128],
+        "agent_id": agent_id,
+        "attack_type": "data_exfiltration",
+        "severity": "high" if is_block else "medium",
+        "action": "block" if is_block else "monitor",
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "hook_point": str(hook_point or channel or "client_dlp")[:256],
+        "url": str(url)[:2048] if url else None,
+        "confidence": 0.9,
+        "blocked": is_block,
+        "metadata": meta,
+    }
 
 
 class RaspSensorClient:
@@ -98,15 +191,31 @@ class RaspSensorClient:
                 params=params,
             )
         if resp.status_code >= 400:
-            detail = resp.text[:240]
-            raise CloyApiError(f"RASP API {method} {path} failed ({resp.status_code}): {detail}")
+            try:
+                body: Any = resp.json()
+            except (ValueError, TypeError):
+                body = {"detail": (resp.text or "")[:240]}
+            message, missing = format_entitlement_http_error(
+                resp.status_code,
+                f"RASP {method} {path}",
+                body,
+                _RASP_STATUS_HINTS,
+            )
+            if missing:
+                logger.warning("RaspSensorClient: %s", message)
+            raise RaspApiError(
+                message,
+                status_code=resp.status_code,
+                missing_module=missing,
+                response=body,
+            )
         if not resp.content:
             return {}
         data = resp.json()
         return data if isinstance(data, dict) else {}
 
     def register(self, req: RaspRegisterRequest) -> dict[str, Any]:
-        """POST /agents/register."""
+        """POST /agents/register — never forwards client tenant_id (MUST §12)."""
         body: dict[str, Any] = {
             "agent_id": req.agent_id,
             "application": req.application,
@@ -117,10 +226,12 @@ class RaspSensorClient:
             body["environment"] = req.environment
         if req.version:
             body["version"] = req.version
-        if req.tenant_id:
-            body["tenant_id"] = req.tenant_id
+        # tenant_id intentionally omitted — JWT-scoped only.
         if req.metadata:
-            body["metadata"] = req.metadata
+            meta = dict(req.metadata)
+            meta.pop("tenant_id", None)
+            meta.pop("tenantId", None)
+            body["metadata"] = meta
         data = self._request("POST", "/agents/register", json_body=body)
         token = str(data.get("agent_token") or "").strip()
         if token:
@@ -135,10 +246,9 @@ class RaspSensorClient:
             json_body={"agent_id": agent_id, "events": events},
         )
 
-    def list_policies(self, tenant_id: str = "") -> dict[str, Any]:
-        """GET /policies."""
-        params = {"tenant_id": tenant_id} if tenant_id else None
-        return self._request("GET", "/policies", params=params)
+    def list_policies(self) -> dict[str, Any]:
+        """GET /policies — tenant from JWT only (MUST §12); no client override."""
+        return self._request("GET", "/policies", params={"enabled": "true"})
 
     def evaluate_tool_call(
         self,
@@ -171,3 +281,22 @@ class RaspSensorClient:
         if context:
             body["context"] = context
         return self._request("POST", "/ai/prompt/analyze", json_body=body)
+
+    def report_dlp_verdict(
+        self,
+        *,
+        agent_id: str,
+        decision: str,
+        findings: Optional[list[Mapping[str, Any]]] = None,
+        channel: str = "unknown",
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Build + ingest a single DLP verdict as ``data_exfiltration``."""
+        event = build_dlp_rasp_event(
+            agent_id=agent_id,
+            decision=decision,
+            findings=findings,
+            channel=channel,
+            **kwargs,
+        )
+        return self.ingest_telemetry(agent_id=agent_id, events=[event])

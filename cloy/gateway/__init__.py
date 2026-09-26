@@ -20,6 +20,6 @@ Note:
 
 from __future__ import annotations
 
-from .clientGateway import ClientGateway, GatewayApiError
+from .clientGateway import ClientGateway, GatewayApiError, enrich_client_event
 
-__all__ = ["ClientGateway", "GatewayApiError"]
+__all__ = ["ClientGateway", "GatewayApiError", "enrich_client_event"]

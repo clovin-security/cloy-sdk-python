@@ -26,7 +26,7 @@ import secrets
 import time
 
 import httpx
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
 from .auth import build_auth_headers
