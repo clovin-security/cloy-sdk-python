@@ -3,8 +3,10 @@
 Responsibility:
     SDK client gateway that overrides provider base URLs to route through the
     CLOY gateway proxy, authenticates with a tenant JWT for control-plane
-    APIs, syncs policy with TTL cache, batches events, and fails closed when
-    the backend is unreachable.
+    APIs, syncs policy with TTL cache, batches events (with an offline
+    re-queue), runs a background heartbeat/policy-sync loop, scans outbound
+    prompt payloads with a local DLP hook, and fails closed when the backend
+    is unreachable.
 
 Usage:
     from cloy.gateway import ClientGateway
@@ -12,12 +14,18 @@ Usage:
     gw = ClientGateway()
     await gw.register(platform="python-sdk", version="2.0.1", device_fingerprint="...")
     policy = await gw.getPolicy()
+    await gw.startHeartbeat()
+    verdict = await gw.scanPrompt({"messages": [{"role": "user", "content": "..."}]})
+    overrides = gw.getProviderOverrides()  # point AI SDK base URLs here
     response = await gw.proxyRequest("openai", "chat/completions", "POST", body={...})
 
 Note:
     Token is stored in memory only and never logged. All client-side code
     fails closed when it cannot reach the backend — cached policy is enforced,
     and if no cache exists the default is DENY for outbound AI calls.
+    ``evaluateAction`` resolves enforcement per policy mode; with a stale or
+    missing bundle HIGH-risk actions fail closed to block while the rest stay
+    monitor. DLP findings never carry matched values.
 
     Auth contract (current backend):
       - /api/v1/gateway/client/* → Authorization: Bearer <JWT>
@@ -27,11 +35,13 @@ Note:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
+import re
 import time
 import uuid
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 
 import httpx
 
@@ -48,6 +58,13 @@ _DEFAULT_POLICY_TTL = 300
 _EVENT_BATCH_SIZE = 50
 _EVENT_FLUSH_INTERVAL = 30.0
 _MAX_QUEUED_EVENTS = 500
+_HEARTBEAT_MIN_INTERVAL = 5.0
+_HEARTBEAT_MAX_INTERVAL = 3600.0
+
+# Upload statuses worth an offline re-queue: transport failure (0), request
+# timeout (408), throttling (429), and any server-side 5xx. Permanent
+# rejections (401/403/404/422) are surfaced to the caller instead of looping.
+_RETRYABLE_UPLOAD_STATUS = frozenset({0, 408, 429})
 
 _STATUS_HINTS = {
     401: "Unauthorized — valid JWT required for gateway client APIs",
@@ -56,6 +73,115 @@ _STATUS_HINTS = {
     409: "Conflict — resource state conflict",
     422: "Unprocessable entity — check session_id and request schema",
 }
+
+# ── Local prompt DLP scan (stdlib re only — dependency-free) ──
+# Findings never carry the matched value — type/subtype/spans only, matching
+# the backend sanitizer contract (raw secrets never leave the process).
+# Confidence mirrors the browser extension scanner so verdicts bucket
+# identically in DLP metrics: >= 0.9 block-eligible, >= 0.7 warn, else allow.
+_DLP_SCAN_MAX_CHARS = 20000
+_DLP_MAX_FINDINGS = 50
+
+_DLP_PATTERNS: List[Tuple[str, str, float, "re.Pattern[str]"]] = [
+    ("secret", "private_key", 0.99, re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+    ("secret", "cloud_access_key", 0.98, re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("credential", "jwt_token", 0.92, re.compile(
+        r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+    )),
+    ("secret", "connection_string", 0.9, re.compile(
+        r"\b(?:postgres|mysql|mongodb|redis)://[^\s]{10,}:[^\s]{10,}@", re.IGNORECASE
+    )),
+    ("financial", "credit_card", 0.92, re.compile(
+        r"\b(?:4\d{3}|5[1-5]\d{2})[\s-]?\d{4}[\s-]?\d{4}[\s-]?\d{4}\b"
+    )),
+    ("financial", "credit_card", 0.92, re.compile(
+        r"\b3[47]\d{2}[\s-]?\d{6}[\s-]?\d{5}\b"
+    )),
+    ("pii", "ssn", 0.95, re.compile(r"\b\d{3}-\d{2}-\d{4}\b")),
+    ("credential", "bearer_token", 0.85, re.compile(
+        r"[Bb]earer\s+[A-Za-z0-9\-_.=]{20,}"
+    )),
+    ("api_key", "generic", 0.8, re.compile(
+        r"\b(?:api[_-]?key|apikey|token|secret)[\"']?\s*[:=]\s*[\"']?[A-Za-z0-9_\-]{20,}",
+        re.IGNORECASE,
+    )),
+    ("credential", "password", 0.75, re.compile(
+        r"\b(?:password|passwd|pwd)[\"']?\s*[:=]\s*[\"']?[^\s'\"<>]{8,}",
+        re.IGNORECASE,
+    )),
+    ("pii", "email", 0.7, re.compile(
+        r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
+    )),
+]
+
+# Provider slugs are interpolated into proxy URLs — a path-traversal or
+# scheme-bearing value must never reach URL construction (SSRF hardening).
+_PROVIDER_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+
+# Provider route slugs served by /gateway/proxy/v1/{provider} (mirrors the
+# CLI local proxy's provider map).
+_KNOWN_PROXY_PROVIDERS: Tuple[str, ...] = (
+    "openai",
+    "anthropic",
+    "google",
+    "deepinfra",
+    "groq",
+    "mistral",
+    "cohere",
+)
+
+
+def _dlp_severity(confidence: float) -> str:
+    """Map a finding confidence to the shared severity vocabulary."""
+    if confidence >= 0.9:
+        return "critical"
+    if confidence >= 0.7:
+        return "high"
+    return "medium"
+
+
+def _scan_dlp_text(text: str) -> Tuple[List[Dict[str, Any]], str]:
+    """Scan one bounded text blob for sensitive data.
+
+    Args:
+        text: Text to scan (truncated to _DLP_SCAN_MAX_CHARS).
+
+    Returns:
+        (findings, redacted_text) — findings carry type/subtype/confidence/
+        severity/index/length only (never the matched value); redacted_text
+        replaces each matched span with ``[REDACTED:<subtype>]``.
+    """
+    window = text[:_DLP_SCAN_MAX_CHARS]
+    findings: List[Dict[str, Any]] = []
+    for ptype, subtype, confidence, pattern in _DLP_PATTERNS:
+        for match in pattern.finditer(window):
+            findings.append(
+                {
+                    "type": ptype,
+                    "subtype": subtype,
+                    "confidence": confidence,
+                    "severity": _dlp_severity(confidence),
+                    "index": match.start(),
+                    "length": match.end() - match.start(),
+                }
+            )
+            if len(findings) >= _DLP_MAX_FINDINGS:
+                break
+        if len(findings) >= _DLP_MAX_FINDINGS:
+            break
+    redacted = window
+    for finding in sorted(findings, key=lambda f: f["index"], reverse=True):
+        start = int(finding["index"])
+        end = start + int(finding["length"])
+        redacted = (
+            redacted[:start] + f"[REDACTED:{finding['subtype']}]" + redacted[end:]
+        )
+    return findings, redacted
+
+
+def _dlp_worst_confidence(findings: List[Dict[str, Any]]) -> float:
+    """Return the highest finding confidence (0.0 when clean)."""
+    return max((float(f.get("confidence") or 0.0) for f in findings), default=0.0)
 
 
 class GatewayApiError(Exception):
@@ -168,6 +294,8 @@ class ClientGateway:
         self._lastFlush: float = time.monotonic()
         self._client: Optional[httpx.AsyncClient] = None
         self._identity: Optional[Dict[str, Any]] = dict(identity) if identity else None
+        self._heartbeatTask: Optional["asyncio.Task[None]"] = None
+        self._heartbeatStop: Optional[asyncio.Event] = None
 
     def set_identity(self, identity: Optional[Mapping[str, Any]]) -> None:
         """Replace or clear identity context used on proxy calls."""
@@ -244,8 +372,34 @@ class ClientGateway:
 
         Returns:
             Base URL string for the gateway proxy endpoint.
+
+        Raises:
+            GatewayApiError: When the provider slug is not a safe path
+                segment (path traversal / scheme injection hardening).
         """
-        return f"{self._baseUrl}/gateway/proxy/v1/{provider}"
+        slug = str(provider or "").strip().lower()
+        if not _PROVIDER_SLUG_RE.match(slug):
+            raise GatewayApiError(f"Invalid provider slug: {provider!r}", 422)
+        return f"{self._baseUrl}/gateway/proxy/v1/{slug}"
+
+    def getProviderOverrides(
+        self, providers: Optional[List[str]] = None
+    ) -> Dict[str, str]:
+        """Return AI SDK base-URL overrides that route through the gateway.
+
+        Point each provider client's ``base_url`` at the returned URL so all
+        outbound AI traffic flows through the gateway proxy (base-URL
+        override mode — the alternative to HTTP(S)_PROXY routing).
+
+        Args:
+            providers: Explicit provider slugs; defaults to the known
+                provider route set.
+
+        Returns:
+            Mapping of provider slug → gateway proxy base URL.
+        """
+        names = list(providers) if providers else list(_KNOWN_PROXY_PROVIDERS)
+        return {name: self.getProxyBaseUrl(name) for name in names}
 
     def isPolicyStale(self) -> bool:
         """Check if the cached policy is stale or missing."""
@@ -264,6 +418,186 @@ class ClientGateway:
         if not self._modelAllowlist:
             return True
         return model in self._modelAllowlist
+
+    def _policyModeForAction(
+        self, policy: Mapping[str, Any], actionType: str
+    ) -> Optional[str]:
+        """Resolve the strictest enabled policy mode for one action type.
+
+        Args:
+            policy: Cached policy bundle (``policies`` list of rows with
+                type/mode/enabled/scope).
+            actionType: Gateway policy type (input, output, tool, model,
+                data_class, network, client).
+
+        Returns:
+            "block" when any matching enabled policy enforces block,
+            "monitor" when matching policies are monitor/audit only,
+            None when no matching enabled policy exists.
+        """
+        modes: List[str] = []
+        for row in policy.get("policies") or []:
+            if not isinstance(row, Mapping) or not row.get("enabled"):
+                continue
+            rowType = str(row.get("type") or "").strip().lower()
+            if rowType != str(actionType).strip().lower():
+                continue
+            modes.append(str(row.get("mode") or "").strip().lower())
+        if any(m == "block" for m in modes):
+            return "block"
+        if any(m in ("monitor", "audit") for m in modes):
+            return "monitor"
+        return None
+
+    async def evaluateAction(self, actionType: str, riskLevel: str = "medium") -> str:
+        """Resolve the enforcement decision for an action — fail-closed offline.
+
+        Fresh policy: the strictest matching enabled policy mode wins
+        (block beats monitor). Stale/missing policy (backend unreachable):
+        HIGH-risk actions fail closed to block, everything else stays
+        monitor — a stale bundle never silently allows high-risk egress.
+
+        Args:
+            actionType: Gateway policy type (input, output, tool, model, ...).
+            riskLevel: "high" | "medium" | "low" for the offline fallback.
+
+        Returns:
+            "block" or "monitor".
+        """
+        if self.isPolicyStale():
+            try:
+                await self.getPolicy()
+            except GatewayApiError:
+                logger.debug("evaluateAction — policy refresh unavailable (offline)")
+        cached = self.getCachedPolicy()
+        if cached is not None:
+            mode = self._policyModeForAction(cached, actionType)
+            if mode is not None:
+                return mode
+        return "block" if str(riskLevel or "").lower() == "high" else "monitor"
+
+    def _enforceDecision(self, rawDecision: str, mode: str) -> str:
+        """Downgrade a raw block verdict when the effective mode is monitor."""
+        if rawDecision == "block" and mode != "block":
+            return "warn"
+        return rawDecision
+
+    @staticmethod
+    def _extractPromptTexts(
+        payload: Union[str, Mapping[str, Any], List[Any]],
+        depth: int = 0,
+        budget: Optional[List[int]] = None,
+    ) -> List[str]:
+        """Collect bounded string values from a prompt payload.
+
+        Args:
+            payload: String prompt or a nested dict/list payload (e.g. an
+                AI SDK request body).
+            depth: Current recursion depth (capped at 4).
+            budget: Mutable [remaining] character budget shared across the
+                walk — keeps worst-case work bounded.
+
+        Returns:
+            List of text blobs (each truncated to _DLP_SCAN_MAX_CHARS).
+        """
+        if budget is None:
+            budget = [_DLP_SCAN_MAX_CHARS * 4]
+        if depth > 4 or budget[0] <= 0:
+            return []
+        if isinstance(payload, str):
+            budget[0] -= len(payload)
+            return [payload[:_DLP_SCAN_MAX_CHARS]] if payload else []
+        texts: List[str] = []
+        if isinstance(payload, Mapping):
+            values: List[Any] = list(payload.values())
+        elif isinstance(payload, list):
+            values = list(payload)
+        else:
+            return []
+        for value in values:
+            if budget[0] <= 0:
+                break
+            if isinstance(value, str):
+                budget[0] -= len(value)
+                if value:
+                    texts.append(value[:_DLP_SCAN_MAX_CHARS])
+            elif isinstance(value, (Mapping, list)):
+                texts.extend(
+                    ClientGateway._extractPromptTexts(value, depth + 1, budget)
+                )
+        return texts
+
+    async def scanPrompt(
+        self,
+        payload: Union[str, Mapping[str, Any], List[Any]],
+        context: Optional[Mapping[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Local DLP hook for outbound prompt payloads.
+
+        Scans the payload (string or nested AI SDK request body) with the
+        stdlib pattern table, resolves the enforcement mode via
+        {@link evaluateAction} (fail-closed offline), and queues an
+        ``input_check`` client event for every non-allow verdict. Findings
+        never carry matched values; only string payloads get redacted text.
+
+        Args:
+            payload: Prompt string or nested request payload.
+            context: Optional scan context (channel, provider, model, url).
+
+        Returns:
+            Dict with decision (allow|warn|block|redact), verdict (raw
+            pre-enforcement decision), findings (value-free), risk, mode,
+            and redacted_text for string payloads with redaction.
+        """
+        texts = self._extractPromptTexts(payload)
+        findings: List[Dict[str, Any]] = []
+        for text in texts:
+            textFindings, _ = _scan_dlp_text(text)
+            findings.extend(textFindings)
+            if len(findings) >= _DLP_MAX_FINDINGS:
+                findings = findings[:_DLP_MAX_FINDINGS]
+                break
+        worst = _dlp_worst_confidence(findings)
+        rawDecision = "block" if worst >= 0.9 else ("warn" if worst >= 0.7 else "allow")
+        risk = "high" if worst >= 0.9 else ("medium" if worst >= 0.7 else "low")
+        mode = await self.evaluateAction("input", risk)
+        decision = self._enforceDecision(rawDecision, mode)
+
+        result: Dict[str, Any] = {
+            "decision": decision,
+            "verdict": rawDecision,
+            "risk": risk,
+            "mode": mode,
+            "findings": findings,
+        }
+        if isinstance(payload, str) and findings and decision in ("warn", "block"):
+            _, redacted = _scan_dlp_text(payload)
+            result["redacted_text"] = redacted
+            if decision == "warn":
+                # Monitor-mode downgrade: redact-and-let-through so the
+                # prompt can proceed with sensitive spans stripped.
+                result["decision"] = "redact"
+        if decision != "allow":
+            safeContext = {
+                str(k): str(v)[:256]
+                for k, v in (context or {}).items()
+                if isinstance(v, (str, int, float, bool))
+            }
+            self.queueEvent(
+                {
+                    "event_type": "input_check",
+                    "decision": result["decision"],
+                    "verdict": rawDecision,
+                    "enforcement": self.enforcement_label(),
+                    "channel": str(safeContext.get("channel") or "sdk")[:64],
+                    "input": {
+                        "text_length": sum(len(t) for t in texts),
+                        "context": safeContext,
+                    },
+                    "evidence": findings,
+                }
+            )
+        return result
 
     async def register(
         self,
@@ -471,6 +805,35 @@ class ClientGateway:
             run_id=identity.get("run_id") or identity.get("runId"),
             trace_id=identity.get("trace_id") or identity.get("traceId"),
         )
+        # Credential-bound proof — when the identity carries an enrolled
+        # DpopKey, sign a fresh proof bound to this method/URL/gateway
+        # credential/lease. A caller-supplied DPoP header always wins.
+        dpop_key = identity.get("dpop_key")
+        if dpop_key is not None and not any(
+            str(h).lower() == "dpop" for h in reqHeaders
+        ):
+            from ..dpop import DpopKey, create_dpop_proof
+
+            if not isinstance(dpop_key, DpopKey):
+                raise GatewayApiError(
+                    "identity['dpop_key'] must be a cloy.dpop.DpopKey instance", 422
+                )
+            lowered = {str(k).lower(): str(v) for k, v in reqHeaders.items()}
+            gateway_token = lowered.get("cloy-gateway-key", "")
+            if not gateway_token:
+                auth = lowered.get("authorization", "")
+                if auth.lower().startswith("bearer "):
+                    gateway_token = auth[7:]
+            reqHeaders["DPoP"] = create_dpop_proof(
+                dpop_key,
+                method=method,
+                url=url,
+                gateway_token=gateway_token,
+                workload_id=str(
+                    identity.get("workload_id") or identity.get("workloadId") or ""
+                ),
+                lease_id=str(identity.get("lease_id") or identity.get("leaseId") or ""),
+            )
         client = self._getHttpClient()
         try:
             resp = await client.request(
@@ -504,14 +867,33 @@ class ClientGateway:
     async def flushEvents(self) -> Dict[str, Any]:
         """Flush queued events to the gateway.
 
+        On transient failures (transport error, timeout, throttle, 5xx) the
+        batch is re-queued at the front of the bounded queue so offline
+        telemetry is not lost; permanent rejections (401/403/404/422)
+        propagate to the caller without re-queueing.
+
         Returns:
             Response dict with accepted and emitted counts.
         """
         if not self._eventBatch:
             return {"accepted": 0, "emitted": 0}
         batch = self._eventBatch[:_EVENT_BATCH_SIZE]
-        self._eventBatch = self._eventBatch[_EVENT_BATCH_SIZE:]
-        result = await self.uploadEvents(batch)
+        rest = self._eventBatch[_EVENT_BATCH_SIZE:]
+        # Pop first — a permanent rejection drops the batch, a transient one
+        # re-queues it below (nothing is silently kept twice).
+        self._eventBatch = rest
+        try:
+            result = await self.uploadEvents(batch)
+        except GatewayApiError as exc:
+            status = int(getattr(exc, "status_code", 0) or 0)
+            if status in _RETRYABLE_UPLOAD_STATUS or status >= 500:
+                self._eventBatch = (batch + self._eventBatch)[:_MAX_QUEUED_EVENTS]
+                logger.warning(
+                    "ClientGateway.flushEvents — %d events re-queued (status=%s)",
+                    len(batch),
+                    status,
+                )
+            raise
         self._lastFlush = time.monotonic()
         return result
 
@@ -524,8 +906,74 @@ class ClientGateway:
         if shouldFlush and self._eventBatch:
             await self.flushEvents()
 
+    async def _heartbeatLoop(self, interval: float) -> None:
+        """Background heartbeat/policy-sync/flush loop (best-effort ticks)."""
+        stopEvent = self._heartbeatStop
+        assert stopEvent is not None
+        while not stopEvent.is_set():
+            try:
+                await asyncio.wait_for(stopEvent.wait(), timeout=interval)
+                break  # stop signalled while waiting
+            except asyncio.TimeoutError:
+                pass
+            try:
+                await self.heartbeat()
+                # Keep the policy cache fresh so fail-closed evaluation has
+                # current modes; a stale cache degrades to the offline rule.
+                await self.getPolicy()
+                await self.maybeFlushEvents()
+            except asyncio.CancelledError:
+                raise
+            except GatewayApiError as exc:
+                logger.debug("ClientGateway heartbeat tick failed: %s", exc)
+            except Exception as exc:  # pragma: no cover - defensive
+                logger.debug("ClientGateway heartbeat tick error: %s", exc)
+
+    async def startHeartbeat(self, intervalSeconds: Optional[float] = None) -> bool:
+        """Start the background heartbeat/policy-sync/flush loop.
+
+        Args:
+            intervalSeconds: Tick interval; defaults to half the policy TTL
+                (bounded to [5, 3600] seconds).
+
+        Returns:
+            True when a new loop started, False when one is already running.
+
+        Raises:
+            GatewayApiError: 422 when no session is registered yet.
+        """
+        if self._heartbeatTask is not None and not self._heartbeatTask.done():
+            return False
+        if not self._sessionId:
+            raise GatewayApiError("No active session — call register() first", 422)
+        interval = float(intervalSeconds or (self._policyTtl / 2.0))
+        interval = min(max(interval, _HEARTBEAT_MIN_INTERVAL), _HEARTBEAT_MAX_INTERVAL)
+        self._heartbeatStop = asyncio.Event()
+        self._heartbeatTask = asyncio.ensure_future(self._heartbeatLoop(interval))
+        logger.debug("ClientGateway heartbeat loop started (interval=%.0fs)", interval)
+        return True
+
+    async def stopHeartbeat(self) -> None:
+        """Stop the background heartbeat loop (idempotent)."""
+        stopEvent = self._heartbeatStop
+        task = self._heartbeatTask
+        self._heartbeatTask = None
+        self._heartbeatStop = None
+        if stopEvent is not None:
+            stopEvent.set()
+        if task is None or task.done():
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.debug("ClientGateway heartbeat stop error: %s", exc)
+
     async def close(self) -> None:
-        """Close the HTTP client and flush any pending events."""
+        """Stop the heartbeat loop, flush pending events, close the client."""
+        await self.stopHeartbeat()
         if self._eventBatch:
             try:
                 await self.flushEvents()

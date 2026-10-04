@@ -104,6 +104,11 @@ from .proxy_identity import (
     build_proxy_identity_headers,
     merge_proxy_identity_headers,
 )
+from .dpop import (
+    DpopKey,
+    canonicalize_htu,
+    create_dpop_proof,
+)
 from .exceptions import (
     CloyApiError,
     PipelineLimitExceededError,
@@ -186,6 +191,9 @@ __all__ = [
     "PROXY_IDENTITY_REQUEST_SCHEMA",
     "build_proxy_identity_headers",
     "merge_proxy_identity_headers",
+    "DpopKey",
+    "canonicalize_htu",
+    "create_dpop_proof",
     "SDK_VERSION",
     # Errors
     "CloyApiError",

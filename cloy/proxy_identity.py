@@ -25,6 +25,8 @@ PROXY_IDENTITY_REQUEST_SCHEMA: dict[str, Any] = {
         "x-cloy-attestation-nonce": "Nonce bound to the attestation (optional if in record)",
         "x-cloy-scope": f"Call scope; default {PROXY_IDENTITY_SCOPE}",
         "x-cloy-identity-context": "JSON blob combining the fields above",
+        "dpop": "ES256 DPoP proof JWT; required when the lease is key-bound "
+        "(alias: x-cloy-dpop)",
     },
     "correlationHeaders": {
         "x-cloy-agent-id": "Agent id for event correlation (does not alone enforce)",
@@ -40,6 +42,7 @@ PROXY_IDENTITY_REQUEST_SCHEMA: dict[str, Any] = {
             "scope": "string",
             "agent_id": "string",
             "run_id": "string",
+            "dpop_proof": "string — compact ES256 DPoP JWT",
         },
         "alias": "gateway_identity",
     },
@@ -61,6 +64,7 @@ def build_proxy_identity_headers(
     agent_id: Optional[str] = None,
     run_id: Optional[str] = None,
     trace_id: Optional[str] = None,
+    dpop_proof: Optional[str] = None,
 ) -> dict[str, str]:
     """Build the SDK header set for identity-bound ``/gateway/proxy/*`` calls.
 
@@ -83,6 +87,8 @@ def build_proxy_identity_headers(
         headers["x-cloy-run-id"] = str(run_id).strip()
     if trace_id:
         headers["x-cloy-trace-id"] = str(trace_id).strip()
+    if dpop_proof:
+        headers["DPoP"] = str(dpop_proof).strip()
     return headers
 
 
@@ -97,6 +103,7 @@ def merge_proxy_identity_headers(
     agent_id: Optional[str] = None,
     run_id: Optional[str] = None,
     trace_id: Optional[str] = None,
+    dpop_proof: Optional[str] = None,
 ) -> dict[str, str]:
     """Merge identity headers into ``base``. Caller-supplied keys win."""
     if not str(workload_id or "").strip():
@@ -110,6 +117,7 @@ def merge_proxy_identity_headers(
         agent_id=agent_id,
         run_id=run_id,
         trace_id=trace_id,
+        dpop_proof=dpop_proof,
     )
     return {**identity, **dict(base)}
 
