@@ -20,7 +20,6 @@ Note:
 from __future__ import annotations
 
 import os
-import secrets
 import time
 
 import httpx
@@ -30,15 +29,15 @@ from .auth import build_mcp_auth_headers
 from .constants import (
     DEFAULT_BASE_URL,
     DEFAULT_TIMEOUT,
-    IDEMPOTENT_METHODS,
-    MAX_RETRIES,
-    RETRY_BASE_DELAY,
-    RETRY_STATUSES,
     SDK_VERSION,
     USER_AGENT,
 )
 from .exceptions import CloyApiError
-from .http_utils import parse_response_json
+from .http_utils import (
+    build_request_headers,
+    parse_response_json,
+    request_with_retries,
+)
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 BASE_PATH = "/api/v1/mcp"
@@ -126,46 +125,24 @@ class McpProtocolClient:
         params: Optional[dict[str, str]] = None,
     ) -> Any:
         url = f"{BASE_PATH}{path}"
-        req_id = secrets.token_urlsafe(16)
-        extra_headers: dict[str, str] = {
-            "X-Cloy-Request-Id": req_id,
-            "Accept": "application/json",
-        }
+        extra_headers, req_id = build_request_headers(
+            method, extra={"Accept": "application/json"}
+        )
         self._last_request_id = req_id
-        if method in IDEMPOTENT_METHODS:
-            extra_headers["Idempotency-Key"] = secrets.token_urlsafe(24)
 
         if self._on_request:
             self._on_request(method, path, extra_headers)
         start = time.monotonic()
 
-        delay = RETRY_BASE_DELAY
-        last_exc: Exception = CloyApiError("No attempts made", 0)
-        for attempt in range(MAX_RETRIES + 1):
-            try:
-                resp = self._http.request(method, url, json=body, params=params, headers=extra_headers)
-            except httpx.TimeoutException as e:
-                raise CloyApiError(f"Request timed out: {e}", 0) from e
-            except httpx.RequestError as e:
-                raise CloyApiError(f"Network error: {e}", 0) from e
-
-            if resp.status_code not in RETRY_STATUSES:
-                break
-
-            if attempt == MAX_RETRIES:
-                last_exc = CloyApiError(f"Server error after {MAX_RETRIES} retries", resp.status_code, {})
-                break
-
-            retry_after = resp.headers.get("Retry-After", "")
-            try:
-                delay = float(retry_after)
-            except (ValueError, TypeError):
-                delay = min(delay * 2, 60.0)
-            time.sleep(delay)
-        else:
-            if self._on_response:
-                self._on_response(method, path, resp.status_code, time.monotonic() - start, self._last_request_id)
-            raise last_exc
+        resp = request_with_retries(
+            self._http,
+            method,
+            url,
+            json_body=body,
+            params=params,
+            headers=extra_headers,
+            error_factory=CloyApiError,
+        )
 
         data = parse_response_json(resp, error_factory=CloyApiError)
 

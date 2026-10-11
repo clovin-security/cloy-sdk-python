@@ -36,11 +36,16 @@ Note:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
+import sqlite3
+import threading
 import time
 import uuid
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 
 import httpx
@@ -60,6 +65,13 @@ _EVENT_FLUSH_INTERVAL = 30.0
 _MAX_QUEUED_EVENTS = 500
 _HEARTBEAT_MIN_INTERVAL = 5.0
 _HEARTBEAT_MAX_INTERVAL = 3600.0
+
+# Durable event spool — events persist to a SQLite WAL file so a process
+# crash loses nothing; rows are deleted only after a successful upload ack.
+_SPOOL_MAX_ROWS = 10_000
+_SPOOL_MAX_BYTES = 64 * 1024 * 1024
+_SPOOL_MAX_BYTES_ENV = "CLOY_GATEWAY_SPOOL_MAX_BYTES"
+_SPOOL_DISABLE_VALUES = frozenset({"off", "none", "disabled", "false", "0"})
 
 # Upload statuses worth an offline re-queue: transport failure (0), request
 # timeout (408), throttling (429), and any server-side 5xx. Permanent
@@ -184,6 +196,219 @@ def _dlp_worst_confidence(findings: List[Dict[str, Any]]) -> float:
     return max((float(f.get("confidence") or 0.0) for f in findings), default=0.0)
 
 
+def _resolveGatewaySpoolPath() -> Optional[str]:
+    """Resolve the durable event spool path; None when explicitly disabled.
+
+    ``CLOY_GATEWAY_SPOOL_PATH`` wins (``off``/``none``/``disabled``/``false``/
+    ``0`` disable the spool); otherwise the spool lives under
+    ``CLOY_DATA_DIR`` or ``~/.cloy`` — the shared cloy state root.
+    """
+    raw = (os.getenv("CLOY_GATEWAY_SPOOL_PATH") or "").strip()
+    if raw:
+        if raw.lower() in _SPOOL_DISABLE_VALUES:
+            return None
+        return str(Path(raw).expanduser())
+    data_dir = (os.getenv("CLOY_DATA_DIR") or "").strip()
+    root = Path(data_dir).expanduser() if data_dir else Path.home() / ".cloy"
+    return str(root / "gateway-spool.db")
+
+
+def _spoolMaxBytes() -> int:
+    """Return the gateway spool total stored-byte quota (env-overridable)."""
+    raw = (os.getenv(_SPOOL_MAX_BYTES_ENV) or "").strip()
+    if raw:
+        try:
+            value = int(raw)
+            if value > 0:
+                return value
+        except ValueError:
+            pass
+    return _SPOOL_MAX_BYTES
+
+
+def _quarantineCorruptSpool(path: str) -> Optional[str]:
+    """Rename a confirmed-corrupt spool DB (plus WAL/SHM sidecars) aside.
+
+    Returns the quarantined path, or None when the file probed readable or
+    the rename failed — transient errors never trigger a rename.
+    """
+    if not os.path.exists(path):
+        return None
+    probe: Optional[sqlite3.Connection] = None
+    try:
+        probe = sqlite3.connect(path)
+        probe.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+        return None  # readable — the original failure was not corruption
+    except sqlite3.DatabaseError:
+        pass
+    finally:
+        if probe is not None:
+            try:
+                probe.close()
+            except sqlite3.Error:
+                pass
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+    quarantined = f"{path}.corrupt-{stamp}"
+    counter = 0
+    while os.path.exists(quarantined):
+        counter += 1
+        quarantined = f"{path}.corrupt-{stamp}-{counter}"
+    try:
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            sidecar = f"{path}{suffix}"
+            if os.path.exists(sidecar):
+                os.replace(sidecar, f"{quarantined}{suffix}")
+        logger.warning(
+            "ClientGateway quarantined corrupt spool db %s -> %s", path, quarantined
+        )
+        return quarantined
+    except OSError as exc:
+        logger.warning("ClientGateway corrupt spool quarantine failed %s: %s", path, exc)
+        return None
+
+
+class _GatewayEventSpool:
+    """SQLite WAL FIFO spool for queued client events (crash durability).
+
+    Rows persist until the backend acks their upload — a process crash
+    replays them on the next ``ClientGateway`` instance. All failures raise;
+    callers degrade to memory-only queueing so a broken spool never breaks
+    telemetry capture.
+    """
+
+    _DDL = (
+        "CREATE TABLE IF NOT EXISTS gateway_event_spool ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "payload TEXT NOT NULL,"
+        "enqueued_at TEXT NOT NULL)"
+    )
+
+    def __init__(self, path: str, maxRows: int = _SPOOL_MAX_ROWS) -> None:
+        self._path = path
+        self._maxRows = maxRows
+        self._conn: Optional[sqlite3.Connection] = None
+        self._lock = threading.Lock()
+
+    def _connect(self) -> sqlite3.Connection:
+        if self._conn is None:
+            parent = os.path.dirname(os.path.abspath(self._path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            for attempt in range(2):
+                conn = sqlite3.connect(self._path, check_same_thread=False)
+                try:
+                    conn.execute("PRAGMA journal_mode=WAL")
+                    conn.execute("PRAGMA synchronous=NORMAL")
+                    conn.execute("PRAGMA busy_timeout=5000")
+                    conn.execute(self._DDL)
+                    conn.commit()
+                    # Schema probe — connect() is lazy, so a corrupt file only
+                    # surfaces on the first statement touching the DB image.
+                    conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+                except sqlite3.DatabaseError:
+                    conn.close()
+                    if attempt == 0 and _quarantineCorruptSpool(self._path):
+                        continue
+                    raise
+                except Exception:
+                    conn.close()
+                    raise
+                self._conn = conn
+                break
+        return self._conn
+
+    def append(self, event: Dict[str, Any]) -> int:
+        """Insert one event row and return its rowid; enforces row+byte caps."""
+        with self._lock:
+            conn = self._connect()
+            cursor = conn.execute(
+                "INSERT INTO gateway_event_spool (payload, enqueued_at) VALUES (?, ?)",
+                (json.dumps(event, default=str), datetime.now(timezone.utc).isoformat()),
+            )
+            rowid = int(cursor.lastrowid or 0)
+            cursor = conn.execute(
+                "DELETE FROM gateway_event_spool WHERE id NOT IN ("
+                "SELECT id FROM gateway_event_spool ORDER BY id DESC LIMIT ?)",
+                (self._maxRows,),
+            )
+            dropped = cursor.rowcount if cursor.rowcount > 0 else 0
+            maxBytes = _spoolMaxBytes()
+            totalRow = conn.execute(
+                "SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM gateway_event_spool"
+            ).fetchone()
+            totalBytes = int(totalRow[0] or 0) if totalRow else 0
+            quotaDropped = 0
+            if totalBytes > maxBytes:
+                for row in conn.execute(
+                    "SELECT id, LENGTH(payload) FROM gateway_event_spool ORDER BY id ASC"
+                ).fetchall():
+                    if totalBytes <= maxBytes:
+                        break
+                    conn.execute(
+                        "DELETE FROM gateway_event_spool WHERE id = ?", (row[0],)
+                    )
+                    totalBytes -= int(row[1] or 0)
+                    quotaDropped += 1
+            conn.commit()
+            if dropped:
+                logger.warning(
+                    "ClientGateway spool overflow — dropped %d oldest rows (cap=%d)",
+                    dropped,
+                    self._maxRows,
+                )
+            if quotaDropped:
+                logger.warning(
+                    "ClientGateway spool byte quota exceeded — dropped %d oldest "
+                    "rows (cap=%d bytes)",
+                    quotaDropped,
+                    maxBytes,
+                )
+            return rowid
+
+    def readBatch(self, limit: int, excludeIds: Optional[set] = None) -> List[Tuple[int, Dict[str, Any]]]:
+        """Return the oldest rows as (rowid, event) pairs, skipping *excludeIds*."""
+        with self._lock:
+            conn = self._connect()
+            rows = conn.execute(
+                "SELECT id, payload FROM gateway_event_spool ORDER BY id ASC LIMIT ?",
+                (max(limit, 1) * 4,),
+            ).fetchall()
+        batch: List[Tuple[int, Dict[str, Any]]] = []
+        skip = excludeIds or set()
+        for rowId, payload in rows:
+            if len(batch) >= limit:
+                break
+            if int(rowId) in skip:
+                continue
+            try:
+                event = json.loads(payload)
+            except (ValueError, TypeError):
+                event = None
+            if not isinstance(event, dict):
+                continue
+            batch.append((int(rowId), event))
+        return batch
+
+    def deleteIds(self, ids: List[int]) -> None:
+        """Delete acked rows by primary key."""
+        if not ids:
+            return
+        with self._lock:
+            conn = self._connect()
+            conn.executemany(
+                "DELETE FROM gateway_event_spool WHERE id = ?",
+                [(rowId,) for rowId in ids],
+            )
+            conn.commit()
+
+    def close(self) -> None:
+        """Close the connection if open."""
+        with self._lock:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
+
+
 class GatewayApiError(Exception):
     """Raised when the gateway API returns an error response."""
 
@@ -291,6 +516,12 @@ class ClientGateway:
         self._policyCache: Optional[Dict[str, Any]] = None
         self._policyCachedAt: float = 0.0
         self._eventBatch: List[Dict[str, Any]] = []
+        # Parallel to _eventBatch: the durable spool rowid per event (None for
+        # events that never persisted — e.g. injected directly in tests).
+        self._eventBatchIds: List[Optional[int]] = []
+        self._spool: Optional[_GatewayEventSpool] = None
+        self._spoolLoaded: bool = False
+        self._spoolUnavailable: bool = False
         self._lastFlush: float = time.monotonic()
         self._client: Optional[httpx.AsyncClient] = None
         self._identity: Optional[Dict[str, Any]] = dict(identity) if identity else None
@@ -847,17 +1078,93 @@ class ClientGateway:
             logger.error("ClientGateway.proxyRequest failed: %s", exc)
             raise GatewayApiError(f"Proxy request failed: {exc}") from exc
 
+    def _getSpool(self) -> Optional[_GatewayEventSpool]:
+        """Lazily open the durable event spool; None when disabled/broken."""
+        if self._spool is not None or self._spoolUnavailable:
+            return self._spool
+        path = _resolveGatewaySpoolPath()
+        if not path:
+            self._spoolUnavailable = True
+            return None
+        try:
+            self._spool = _GatewayEventSpool(path)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            logger.warning("ClientGateway event spool unavailable: %s", exc)
+            self._spoolUnavailable = True
+        return self._spool
+
+    def _spoolInsert(self, event: Dict[str, Any]) -> Optional[int]:
+        """Persist *event* to the spool; return its rowid or None on failure."""
+        spool = self._getSpool()
+        if spool is None:
+            return None
+        try:
+            return spool.append(event)
+        except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
+            logger.warning("ClientGateway spool insert failed: %s", exc)
+            return None
+
+    def _spoolDelete(self, ids: List[Optional[int]]) -> None:
+        """Delete acked spool rows (best-effort; never raises)."""
+        real_ids = [rowId for rowId in ids if rowId is not None]
+        spool = self._getSpool() if real_ids else None
+        if spool is None:
+            return
+        try:
+            spool.deleteIds(real_ids)
+        except (OSError, sqlite3.Error) as exc:
+            logger.warning("ClientGateway spool delete failed: %s", exc)
+
+    def _refillBatchFromSpool(self) -> None:
+        """Top up the in-memory queue with durable spool rows.
+
+        Pulled events drop their stale ``session_id`` so ``uploadEvents``
+        re-enrichment binds the current session.
+        """
+        spool = self._getSpool()
+        if spool is None:
+            return
+        capacity = _MAX_QUEUED_EVENTS - len(self._eventBatch)
+        if capacity <= 0:
+            return
+        known = {rowId for rowId in self._eventBatchIds if rowId is not None}
+        try:
+            rows = spool.readBatch(capacity, excludeIds=known)
+        except (OSError, sqlite3.Error) as exc:
+            logger.warning("ClientGateway spool read failed: %s", exc)
+            return
+        for rowId, event in rows:
+            event.pop("session_id", None)
+            self._eventBatch.append(event)
+            self._eventBatchIds.append(rowId)
+
+    def _ensureSpoolLoaded(self) -> None:
+        """Load persisted spool rows into the in-memory queue once."""
+        if self._spoolLoaded:
+            return
+        self._spoolLoaded = True
+        try:
+            self._refillBatchFromSpool()
+        except Exception as exc:  # defensive — spool must never break queueing
+            logger.debug("ClientGateway spool load skipped: %s", exc)
+
     def queueEvent(self, event: Dict[str, Any]) -> None:
         """Queue an event for batch upload. Urgent on BLOCK/WARN/REDACT.
 
         Args:
             event: Client event payload dict.
         """
+        self._ensureSpoolLoaded()
         enriched = enrich_client_event(event, self._sessionId)
+        rowid = self._spoolInsert(enriched)
         self._eventBatch.append(enriched)
+        self._eventBatchIds.append(rowid)
         if len(self._eventBatch) > _MAX_QUEUED_EVENTS:
             overflow = len(self._eventBatch) - _MAX_QUEUED_EVENTS
+            # Memory trim only — spool rows stay durable so overflowed events
+            # still upload on a later flush instead of being lost.
             del self._eventBatch[:overflow]
+            del self._eventBatchIds[:overflow]
         decision = str(enriched.get("decision", "")).lower()
         if decision in ("block", "warn", "redact"):
             logger.debug(
@@ -870,35 +1177,53 @@ class ClientGateway:
         On transient failures (transport error, timeout, throttle, 5xx) the
         batch is re-queued at the front of the bounded queue so offline
         telemetry is not lost; permanent rejections (401/403/404/422)
-        propagate to the caller without re-queueing.
+        propagate to the caller without re-queueing. Durable spool rows are
+        deleted only after a successful upload ack.
 
         Returns:
             Response dict with accepted and emitted counts.
         """
+        self._ensureSpoolLoaded()
         if not self._eventBatch:
             return {"accepted": 0, "emitted": 0}
         batch = self._eventBatch[:_EVENT_BATCH_SIZE]
+        if len(self._eventBatchIds) >= len(batch):
+            batchIds = self._eventBatchIds[: len(batch)]
+        else:
+            batchIds = (self._eventBatchIds + [None] * len(batch))[: len(batch)]
         rest = self._eventBatch[_EVENT_BATCH_SIZE:]
+        restIds = self._eventBatchIds[_EVENT_BATCH_SIZE:]
         # Pop first — a permanent rejection drops the batch, a transient one
         # re-queues it below (nothing is silently kept twice).
         self._eventBatch = rest
+        self._eventBatchIds = restIds
         try:
             result = await self.uploadEvents(batch)
         except GatewayApiError as exc:
             status = int(getattr(exc, "status_code", 0) or 0)
             if status in _RETRYABLE_UPLOAD_STATUS or status >= 500:
                 self._eventBatch = (batch + self._eventBatch)[:_MAX_QUEUED_EVENTS]
+                self._eventBatchIds = (batchIds + self._eventBatchIds)[
+                    :_MAX_QUEUED_EVENTS
+                ]
                 logger.warning(
                     "ClientGateway.flushEvents — %d events re-queued (status=%s)",
                     len(batch),
                     status,
                 )
+            else:
+                # Permanent rejection — drop the spool rows too so a poison
+                # batch cannot resurrect on the next process start.
+                self._spoolDelete(batchIds)
             raise
+        self._spoolDelete(batchIds)
+        self._refillBatchFromSpool()
         self._lastFlush = time.monotonic()
         return result
 
     async def maybeFlushEvents(self) -> None:
         """Flush events if batch size or interval threshold is reached."""
+        self._ensureSpoolLoaded()
         shouldFlush = (
             len(self._eventBatch) >= _EVENT_BATCH_SIZE
             or (time.monotonic() - self._lastFlush) > _EVENT_FLUSH_INTERVAL
@@ -974,6 +1299,7 @@ class ClientGateway:
     async def close(self) -> None:
         """Stop the heartbeat loop, flush pending events, close the client."""
         await self.stopHeartbeat()
+        self._ensureSpoolLoaded()
         if self._eventBatch:
             try:
                 await self.flushEvents()
@@ -981,3 +1307,9 @@ class ClientGateway:
                 logger.warning("ClientGateway.close — flush failed: %s", exc)
         if self._client and not self._client.is_closed:
             await self._client.aclose()
+        if self._spool is not None:
+            try:
+                self._spool.close()
+            except (OSError, sqlite3.Error) as exc:
+                logger.debug("ClientGateway spool close failed: %s", exc)
+            self._spool = None

@@ -20,23 +20,19 @@ Note:
 
 from __future__ import annotations
 
-import json
-import secrets
 import time
 from typing import Any, Callable, Optional
 
 import httpx
 
 from .auth import build_auth_headers
+from .constants import DEFAULT_BASE_URL, DEFAULT_TIMEOUT, USER_AGENT
+from .http_utils import (
+    build_request_headers,
+    parse_response_json,
+    request_with_retries,
+)
 from .middleware import validate_target
-
-DEFAULT_BASE_URL = "https://api.clovinsec.com"
-DEFAULT_TIMEOUT = 30.0
-
-_RETRY_STATUSES = {429, 503, 502, 504}
-_MAX_RETRIES = 3
-_RETRY_BASE_DELAY = 1.0
-_IDEMPOTENT_METHODS = {"POST", "PUT", "PATCH"}
 
 
 class WebhooksApiError(Exception):
@@ -114,7 +110,7 @@ class WebhooksClient:
             base_url=self._base,
             headers={
                 **auth_headers,
-                "User-Agent": "cloy-sdk-python/1.0.0",
+                "User-Agent": USER_AGENT,
             },
             timeout=self._timeout,
         )
@@ -152,54 +148,24 @@ class WebhooksClient:
         params: Optional[dict[str, str]] = None,
     ) -> Any:
         url = f"/api/v1/webhooks{path}"
-        req_id = secrets.token_urlsafe(16)
-        extra_headers: dict[str, str] = {
-            "X-Cloy-Request-Id": req_id,
-        }
+        extra_headers, req_id = build_request_headers(method, extra=None)
         self._last_request_id = req_id
-        if method in _IDEMPOTENT_METHODS:
-            extra_headers["Idempotency-Key"] = secrets.token_urlsafe(24)
 
         if self._on_request:
             self._on_request(method, path, extra_headers)
         start = time.monotonic()
 
-        delay = _RETRY_BASE_DELAY
-        last_exc: Exception = WebhooksApiError("No attempts made", 0)
-        for attempt in range(_MAX_RETRIES + 1):
-            try:
-                resp = self._http.request(method, url, json=body, params=params, headers=extra_headers)
-            except httpx.TimeoutException as e:
-                raise WebhooksApiError(f"Request timed out: {e}", 0) from e
-            except httpx.RequestError as e:
-                raise WebhooksApiError(f"Network error: {e}", 0) from e
+        resp = request_with_retries(
+            self._http,
+            method,
+            url,
+            json_body=body,
+            params=params,
+            headers=extra_headers,
+            error_factory=WebhooksApiError,
+        )
 
-            if resp.status_code not in _RETRY_STATUSES:
-                break
-
-            if attempt == _MAX_RETRIES:
-                last_exc = WebhooksApiError(f"Server error after {_MAX_RETRIES} retries", resp.status_code, {})
-                break
-
-            retry_after = resp.headers.get("Retry-After", "")
-            try:
-                delay = float(retry_after)
-            except (ValueError, TypeError):
-                delay = min(delay * 2, 60.0)
-            time.sleep(delay)
-        else:
-            if self._on_response:
-                self._on_response(method, path, resp.status_code, time.monotonic() - start, self._last_request_id)
-            raise last_exc
-
-        try:
-            data = resp.json()
-        except (json.JSONDecodeError, ValueError) as exc:
-            raise WebhooksApiError(
-                f"Invalid JSON response: {exc}",
-                resp.status_code,
-                {"raw": (resp.text or "")[:500]},
-            ) from exc
+        data = parse_response_json(resp, error_factory=WebhooksApiError)
 
         if self._on_response:
             self._on_response(method, path, resp.status_code, time.monotonic() - start, self._last_request_id)

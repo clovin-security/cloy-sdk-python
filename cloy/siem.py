@@ -18,15 +18,13 @@ Note:
 
 from __future__ import annotations
 
-import json
 from typing import Any, Optional
 
 import httpx
 
 from .auth import build_auth_headers
-
-DEFAULT_BASE_URL = "https://api.clovinsec.com"
-DEFAULT_TIMEOUT = 30.0
+from .constants import DEFAULT_BASE_URL, DEFAULT_TIMEOUT, USER_AGENT
+from .http_utils import parse_response_json
 
 
 class SiemApiError(Exception):
@@ -108,7 +106,7 @@ class SiemClient:
         headers = {
             **build_auth_headers(api_key=self._api_key, bearer_token=self._bearer_token),
             "Content-Type": "application/json",
-            "User-Agent": "cloy-sdk-python/1.0.0",
+            "User-Agent": USER_AGENT,
         }
         with httpx.Client(timeout=self._timeout) as client:
             try:
@@ -119,14 +117,7 @@ class SiemClient:
                 raise SiemApiError(f"Request timed out: {e}", 0) from e
             except httpx.RequestError as e:
                 raise SiemApiError(f"Network error: {e}", 0) from e
-            try:
-                data = resp.json()
-            except (json.JSONDecodeError, ValueError) as exc:
-                raise SiemApiError(
-                    f"Invalid JSON response: {exc}",
-                    resp.status_code,
-                    {"raw": (resp.text or "")[:500]},
-                ) from exc
+            data = parse_response_json(resp, error_factory=SiemApiError)
             if resp.is_error:
                 msg = data.get("detail") or data.get("message") or resp.reason_phrase
                 raise SiemApiError(msg, resp.status_code, data)

@@ -8,6 +8,9 @@ MCP servers, SIEM operations, LLM provider key management, and more.
 Modules:
   CloyClient             — Pipeline API (scans, ingest, webhooks, metrics)
   AsyncCloyClient        — Async version of CloyClient
+  AgentsClient           — Ad-hoc agent runs (/api/v1/agents/{name}/runs)
+  SkillsClient           — Persona skill listing and content
+  PersonasClient         — Agent persona discovery
   ExtensionsClient       — Extension Platform (sessions, browser commands, CLI bridge)
   VpnClient              — VPN & Network Access
   ProxyClient            — Traffic intercept (intercept, inspect, forward, block, replay)
@@ -34,6 +37,10 @@ Note:
 """
 
 from .client import CloyClient, AsyncCloyClient
+from .agents import AgentsClient, AsyncAgentsClient, AgentRunHandle, AgentRunStatus
+from .skills import SkillsClient, AsyncSkillsClient, SkillInfo
+from .personas import PersonasClient, AsyncPersonasClient, PersonaInfo
+from .providers import toAnthropicTools, toOpenAITools
 from .extensions import ExtensionsClient
 from .vpn import VpnClient
 from .proxy import ProxyClient, ProxyConfig
@@ -124,6 +131,18 @@ __all__ = [
     # Core
     "CloyClient",
     "AsyncCloyClient",
+    "AgentsClient",
+    "AsyncAgentsClient",
+    "AgentRunHandle",
+    "AgentRunStatus",
+    "SkillsClient",
+    "AsyncSkillsClient",
+    "SkillInfo",
+    "PersonasClient",
+    "AsyncPersonasClient",
+    "PersonaInfo",
+    "toAnthropicTools",
+    "toOpenAITools",
     "ExtensionsClient",
     "VpnClient",
     "ProxyClient",
