@@ -39,7 +39,19 @@ from .http_utils import (
     request_with_retries,
 )
 
-MCP_PROTOCOL_VERSION = "2024-11-05"
+# Negotiable MCP protocol versions, newest-first — mirrors the CLI server
+# (``cli/agent/tools/mcp/mcpServer.py``) and the backend
+# ``MCP_SUPPORTED_PROTOCOL_VERSIONS``. A candidate is accepted only when the
+# server explicitly echoes it; the legacy 2024-11-05 pin stays last so old
+# peers can still be negotiated with, never assumed silently.
+MCP_SUPPORTED_PROTOCOL_VERSIONS: tuple = (
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+)
+# Default/newest version — kept for backward compatibility with SDK callers.
+MCP_PROTOCOL_VERSION = MCP_SUPPORTED_PROTOCOL_VERSIONS[0]
 BASE_PATH = "/api/v1/mcp"
 
 
@@ -169,8 +181,12 @@ class McpProtocolClient:
     ) -> dict[str, Any]:
         """Initialize an MCP session.
 
-        Sends the ``initialize`` JSON-RPC method with protocol version
-        and client capabilities.
+        Sends the ``initialize`` JSON-RPC method, negotiating the protocol
+        version newest-first over ``MCP_SUPPORTED_PROTOCOL_VERSIONS``. A
+        candidate is accepted only when the server's reply echoes exactly the
+        requested version; when no candidate matches, the last mismatch is
+        raised (fail closed — a legacy 2024-11-05 peer is honored only via
+        that explicit echo, never silently).
 
         Args:
             client_info: Optional dict with ``name`` and ``version``.
@@ -178,15 +194,39 @@ class McpProtocolClient:
 
         Returns:
             dict with server capabilities and protocol version.
+
+        Raises:
+            CloyApiError: When the RPC fails or no supported protocol version
+                is negotiated.
         """
-        return self.rpc(
-            "initialize",
-            {
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": client_info or {"name": "cloy-sdk-python", "version": SDK_VERSION},
-            },
-        )
+        resolved_client = client_info or {
+            "name": "cloy-sdk-python",
+            "version": SDK_VERSION,
+        }
+        last_error: Optional[CloyApiError] = None
+        for version in MCP_SUPPORTED_PROTOCOL_VERSIONS:
+            result = self.rpc(
+                "initialize",
+                {
+                    "protocolVersion": version,
+                    "capabilities": {},
+                    "clientInfo": resolved_client,
+                },
+            )
+            replied = (
+                result.get("protocolVersion") if isinstance(result, dict) else None
+            )
+            if replied == version:
+                return result
+            last_error = CloyApiError(
+                f"MCP server replied protocolVersion {replied!r} "
+                f"for requested {version!r}",
+                0,
+                result if isinstance(result, dict) else {},
+            )
+        if last_error is not None:
+            raise last_error
+        raise CloyApiError("MCP server negotiated no supported protocol version", 0, {})
 
     def list_tools(self) -> dict[str, Any]:
         """List available tools from the connected MCP server.

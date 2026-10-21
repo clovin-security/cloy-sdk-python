@@ -92,6 +92,8 @@ _STATUS_HINTS = {
 # Confidence mirrors the browser extension scanner so verdicts bucket
 # identically in DLP metrics: >= 0.9 block-eligible, >= 0.7 warn, else allow.
 _DLP_SCAN_MAX_CHARS = 20000
+_DLP_SCAN_WINDOW_OVERLAP = 256
+_DLP_SCAN_HARD_MAX_CHARS = 400_000
 _DLP_MAX_FINDINGS = 50
 
 _DLP_PATTERNS: List[Tuple[str, str, float, "re.Pattern[str]"]] = [
@@ -152,43 +154,92 @@ def _dlp_severity(confidence: float) -> str:
     return "medium"
 
 
-def _scan_dlp_text(text: str) -> Tuple[List[Dict[str, Any]], str]:
-    """Scan one bounded text blob for sensitive data.
+def _scan_dlp_text(text: str) -> Tuple[List[Dict[str, Any]], str, int]:
+    """Scan text for sensitive data across successive overlapping windows.
+
+    The whole input is scanned — in _DLP_SCAN_MAX_CHARS windows with a small
+    overlap so boundary-spanning matches are caught exactly once — up to
+    _DLP_SCAN_HARD_MAX_CHARS. Anything beyond the hard cap is NOT scanned and
+    is reported via ``unscanned_tail_chars``; callers must not treat the
+    redacted text as verified-safe for that tail.
 
     Args:
-        text: Text to scan (truncated to _DLP_SCAN_MAX_CHARS).
+        text: Text to scan.
 
     Returns:
-        (findings, redacted_text) — findings carry type/subtype/confidence/
-        severity/index/length only (never the matched value); redacted_text
-        replaces each matched span with ``[REDACTED:<subtype>]``.
+        (findings, redacted_text, unscanned_tail_chars) — findings carry
+        type/subtype/confidence/severity/index/length only (never the matched
+        value); redacted_text replaces each matched span with
+        ``[REDACTED:<subtype>]``.
     """
-    window = text[:_DLP_SCAN_MAX_CHARS]
-    findings: List[Dict[str, Any]] = []
-    for ptype, subtype, confidence, pattern in _DLP_PATTERNS:
-        for match in pattern.finditer(window):
-            findings.append(
-                {
-                    "type": ptype,
-                    "subtype": subtype,
-                    "confidence": confidence,
-                    "severity": _dlp_severity(confidence),
-                    "index": match.start(),
-                    "length": match.end() - match.start(),
-                }
-            )
-            if len(findings) >= _DLP_MAX_FINDINGS:
-                break
-        if len(findings) >= _DLP_MAX_FINDINGS:
+    scanLimit = min(len(text), _DLP_SCAN_HARD_MAX_CHARS)
+    rawSpans: List[Tuple[int, int, Dict[str, Any]]] = []
+    windowStart = 0
+    while windowStart < scanLimit:
+        windowEnd = min(scanLimit, windowStart + _DLP_SCAN_MAX_CHARS)
+        window = text[windowStart:windowEnd]
+        for ptype, subtype, confidence, pattern in _DLP_PATTERNS:
+            for match in pattern.finditer(window):
+                rawSpans.append(
+                    (
+                        windowStart + match.start(),
+                        windowStart + match.end(),
+                        {"type": ptype, "subtype": subtype, "confidence": confidence},
+                    )
+                )
+        if windowEnd >= scanLimit:
             break
-    redacted = window
-    for finding in sorted(findings, key=lambda f: f["index"], reverse=True):
-        start = int(finding["index"])
-        end = start + int(finding["length"])
+        windowStart = windowEnd - _DLP_SCAN_WINDOW_OVERLAP
+    unscannedTail = max(0, len(text) - scanLimit)
+    # The same secret seen in two adjacent windows produces exact-duplicate
+    # spans — collapse those. Genuinely overlapping hits from different
+    # patterns (JWT inside a Bearer header) both stay in the report; only
+    # the replacement step merges spans so offsets cannot corrupt.
+    seen: set = set()
+    deduped: List[Tuple[int, int, Dict[str, Any]]] = []
+    for start, end, meta in rawSpans:
+        key = (start, end, str(meta["subtype"]))
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append((start, end, meta))
+    deduped.sort(key=lambda span: span[0])
+    deduped = deduped[:_DLP_MAX_FINDINGS]
+    findings = [
+        {
+            "type": meta["type"],
+            "subtype": meta["subtype"],
+            "confidence": meta["confidence"],
+            "severity": _dlp_severity(float(meta["confidence"])),
+            "index": start,
+            "length": end - start,
+        }
+        for start, end, meta in deduped
+    ]
+    # Overlapping matches must be merged before replacement — applying both
+    # would shift the second span's offsets and corrupt the redacted output.
+    spans = sorted(
+        deduped,
+        key=lambda span: (span[0], -(span[1] - span[0]), -float(span[2]["confidence"])),
+    )
+    merged: List[Tuple[int, int, Dict[str, Any]]] = []
+    for start, end, meta in spans:
+        if merged and start < merged[-1][1]:
+            prevStart, prevEnd, prevMeta = merged[-1]
+            if end > prevEnd:
+                # Overlap extends past the previous span — widen it, keeping
+                # the higher-confidence subtype for the replacement marker.
+                if float(meta["confidence"]) > float(prevMeta["confidence"]):
+                    prevMeta = meta
+                merged[-1] = (prevStart, end, prevMeta)
+            continue
+        merged.append((start, end, meta))
+    redacted = text[:scanLimit]
+    for start, end, meta in reversed(merged):
         redacted = (
-            redacted[:start] + f"[REDACTED:{finding['subtype']}]" + redacted[end:]
+            redacted[:start] + f"[REDACTED:{meta['subtype']}]" + redacted[end:]
         )
-    return findings, redacted
+    return findings, redacted + text[scanLimit:], unscannedTail
 
 
 def _dlp_worst_confidence(findings: List[Dict[str, Any]]) -> float:
@@ -729,7 +780,9 @@ class ClientGateway:
                 walk — keeps worst-case work bounded.
 
         Returns:
-            List of text blobs (each truncated to _DLP_SCAN_MAX_CHARS).
+            List of text blobs (full strings — the scanner bounds per-string
+            work with its own window loop and hard cap; truncating here would
+            silently drop tails before they are ever scanned).
         """
         if budget is None:
             budget = [_DLP_SCAN_MAX_CHARS * 4]
@@ -737,7 +790,7 @@ class ClientGateway:
             return []
         if isinstance(payload, str):
             budget[0] -= len(payload)
-            return [payload[:_DLP_SCAN_MAX_CHARS]] if payload else []
+            return [payload] if payload else []
         texts: List[str] = []
         if isinstance(payload, Mapping):
             values: List[Any] = list(payload.values())
@@ -751,7 +804,7 @@ class ClientGateway:
             if isinstance(value, str):
                 budget[0] -= len(value)
                 if value:
-                    texts.append(value[:_DLP_SCAN_MAX_CHARS])
+                    texts.append(value)
             elif isinstance(value, (Mapping, list)):
                 texts.extend(
                     ClientGateway._extractPromptTexts(value, depth + 1, budget)
@@ -778,12 +831,18 @@ class ClientGateway:
         Returns:
             Dict with decision (allow|warn|block|redact), verdict (raw
             pre-enforcement decision), findings (value-free), risk, mode,
-            and redacted_text for string payloads with redaction.
+            and redacted_text for fully-scanned string payloads with
+            redaction. When ``unscanned_tail_chars`` > 0, redacted_text is
+            omitted entirely — the flag already tells the caller the tail is
+            unverified, and shipping partially-redacted text invites keying
+            off redacted_text alone.
         """
         texts = self._extractPromptTexts(payload)
         findings: List[Dict[str, Any]] = []
+        unscannedTail = 0
         for text in texts:
-            textFindings, _ = _scan_dlp_text(text)
+            textFindings, _, textUnscanned = _scan_dlp_text(text)
+            unscannedTail = max(unscannedTail, textUnscanned)
             findings.extend(textFindings)
             if len(findings) >= _DLP_MAX_FINDINGS:
                 findings = findings[:_DLP_MAX_FINDINGS]
@@ -802,12 +861,20 @@ class ClientGateway:
             "findings": findings,
         }
         if isinstance(payload, str) and findings and decision in ("warn", "block"):
-            _, redacted = _scan_dlp_text(payload)
-            result["redacted_text"] = redacted
-            if decision == "warn":
-                # Monitor-mode downgrade: redact-and-let-through so the
-                # prompt can proceed with sensitive spans stripped.
-                result["decision"] = "redact"
+            _, redacted, payloadUnscanned = _scan_dlp_text(payload)
+            unscannedTail = max(unscannedTail, payloadUnscanned)
+            if unscannedTail == 0:
+                result["redacted_text"] = redacted
+                if decision == "warn":
+                    # Monitor-mode downgrade: redact-and-let-through so the
+                    # prompt can proceed with sensitive spans stripped. Never
+                    # claimed safe while part of the input went unscanned.
+                    result["decision"] = "redact"
+        if unscannedTail > 0:
+            result["unscanned_tail_chars"] = unscannedTail
+            if decision == "allow":
+                # An unscanned tail must not sail through as a clean allow.
+                result["decision"] = "warn"
         if decision != "allow":
             safeContext = {
                 str(k): str(v)[:256]
