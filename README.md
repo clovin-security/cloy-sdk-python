@@ -41,11 +41,36 @@ if critical:
     raise SystemExit(f"{len(critical)} critical findings — failing build")
 ```
 
+## Identity administration
+
+Use `IdentityAdminClient` for tenant-scoped operator actions. The SDK never
+accepts a client tenant override; the backend derives tenant scope from the
+authenticated credential.
+
+```python
+import os
+
+from cloy import IdentityAdminClient
+
+identity = IdentityAdminClient(api_key=os.environ["CLOY_API_KEY"])
+agents = identity.list_agents()
+leases = identity.list_leases()
+lease = identity.inspect_lease("opaque-lease-id-from-secure-store")
+
+# Lease revocation is immediate and should be explicitly authorized.
+identity.revoke_lease(lease["lease"]["leaseId"])
+```
+
+The client supports lifecycle reads, lease list/inspect/revoke/renew/rotate,
+JWKS and identity trust metrics. Lease handles are sensitive; keep them in
+approved secrets storage and do not place them in logs or model prompts.
+
 ## Package layout
 
 | Module | Responsibility |
 |--------|----------------|
 | `cloy.client` | Pipeline API (`CloyClient` / `AsyncCloyClient`) |
+| `cloy.identity` | Tenant-scoped agent/workload identity administration |
 | `cloy.extensions` | IDE extension sessions + browser commands |
 | `cloy.auth` | Auth header builders (`build_auth_headers`, `build_mcp_auth_headers`) |
 | `cloy.constants` | Shared version, timeouts, retry policy |

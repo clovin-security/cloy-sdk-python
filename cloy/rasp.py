@@ -4,7 +4,7 @@ RaspSensorClient — thin RASP remote sensor transport (`/api/v1/rasp/*`).
 Register, telemetry ingest, policy fetch, and backend evaluate helpers for
 language-specific sensors and sidecars. Does not install in-process hooks.
 
-Event payloads follow backend ``rasp.schemas.RaspEvent`` (snake_case JSON).
+Event payloads follow backend ``rasp.core.schemas.RaspEvent`` (snake_case JSON).
 Extra top-level keys are rejected by the backend (``extra="forbid"``) — put
 SOC fields under ``metadata``.
 

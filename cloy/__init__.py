@@ -96,6 +96,7 @@ from .siem import SiemClient, SiemApiError
 from .llm_providers import LlmProvidersClient, LlmProvidersApiError
 from .enterprise_infra import EnterpriseInfraClient, EnterpriseInfraApiError
 from .rasp import RaspSensorClient, RaspRegisterRequest, build_dlp_rasp_event, RaspApiError
+from .identity import IdentityAdminClient
 from .entitlements import (
     ENTITLEMENT_MODULES,
     normalize_entitlement_module,
@@ -196,6 +197,7 @@ __all__ = [
     "LlmProvidersClient",
     "EnterpriseInfraClient",
     "RaspSensorClient",
+    "IdentityAdminClient",
     "RaspRegisterRequest",
     "RaspApiError",
     "build_dlp_rasp_event",
