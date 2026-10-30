@@ -1,6 +1,6 @@
 """Gateway/proxy identity request helpers (RB-9 SDK residual).
 
-Mirrors backend ``gateway.services.proxyIdentityContext`` so language SDKs
+Mirrors backend ``gateway.proxy.proxyIdentityContext`` so language SDKs
 can attach identity headers on ``/gateway/proxy/*`` without hand-rolling
 header names. Correlation-only headers never trigger enforcement; lease,
 attestation, or an explicit workload/identity-context field does.

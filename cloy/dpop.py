@@ -2,7 +2,7 @@
 
 Generates ES256 (EC P-256) proof JWTs that bind a request to the agent's
 registered workload key. Server-side verification lives in
-``identity.zerotrust.dpopProof`` against the lease's enrolled ``dpop_jkt``
+``identity.zerotrust.oauth.dpopProof`` against the lease's enrolled ``dpop_jkt``
 thumbprint; proofs are bound to tenant, workload, lease, method, URL, and
 the presented gateway credential, and are single-use (shared replay store).
 
@@ -38,7 +38,7 @@ def _b64url_encode(value: bytes) -> str:
 def canonicalize_htu(uri: str) -> str:
     """Normalize the absolute request URI per the DPoP htu comparison rules.
 
-    Mirrors ``identity.zerotrust.dpopProof.canonicalDpopHtu`` — proofs and the
+    Mirrors ``identity.zerotrust.oauth.dpopProof.canonicalDpopHtu`` — proofs and the
     gateway must canonicalize identically or verification fails closed.
     """
     parts = urlsplit(str(uri or ""))
