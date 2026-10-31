@@ -29,6 +29,7 @@ Note:
 
     Auth contract (current backend):
       - /api/v1/gateway/client/* → Authorization: Bearer <JWT>
+        + X-Client-Token + DPoP when the session enrolled a client-held key
       - /gateway/proxy/* → Cloy-Gateway-Key (CLOY_GATEWAY_PROXY_API_KEY)
       - client_token from register is session material, not a JWT replacement
 """
@@ -51,6 +52,7 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 import httpx
 
 from ..constants import DEFAULT_BASE_URL, DEFAULT_TIMEOUT
+from ..dpop import DpopKey, create_dpop_proof
 from ..entitlements import (
     format_entitlement_http_error,
     format_monitor_only_message,
@@ -537,6 +539,8 @@ class ClientGateway:
         CLOY_GATEWAY_PROXY_API_KEY — Key for /gateway/proxy Cloy-Gateway-Key.
         CLOY_GATEWAY_MODEL_ALLOWLIST — Comma-separated allowed model IDs.
         CLOY_GATEWAY_POLICY_TTL — Policy cache TTL in seconds (default: 300).
+        client_dpop_key: Optional pre-provisioned session key; omitted means a
+            fresh DPoP key is generated for each registration.
     """
 
     def __init__(
@@ -547,6 +551,7 @@ class ClientGateway:
         policy_ttl: Optional[int] = None,
         proxy_api_key: Optional[str] = None,
         identity: Optional[Mapping[str, Any]] = None,
+        client_dpop_key: Optional[DpopKey] = None,
     ) -> None:
         self._baseUrl = (base_url or os.getenv("CLOY_GATEWAY_BASE_URL") or DEFAULT_BASE_URL).rstrip("/")
         self._token = token or os.getenv("CLOY_GATEWAY_TOKEN", "")
@@ -562,6 +567,7 @@ class ClientGateway:
         self._policyTtl = policy_ttl or int(os.getenv("CLOY_GATEWAY_POLICY_TTL", str(_DEFAULT_POLICY_TTL)))
         self._sessionId: Optional[str] = None
         self._clientToken: str = ""
+        self._clientDpopKey = client_dpop_key
         # Fail-closed: GenAI session DLP enforce only when backend says entitled:true.
         self._entitled: bool = False
         self._policyCache: Optional[Dict[str, Any]] = None
@@ -596,6 +602,22 @@ class ClientGateway:
         headers: Dict[str, str] = {"Content-Type": "application/json"}
         if self._token:
             headers["Authorization"] = f"Bearer {self._token}"
+        return headers
+
+    def _clientSessionHeaders(self, method: str, requestUrl: str) -> Dict[str, str]:
+        """Build the JWT + session-token + optional DPoP headers for client APIs."""
+        if not self._sessionId or not self._clientToken:
+            raise GatewayApiError("Client session token is unavailable", 401)
+        headers = self._authHeaders()
+        headers["X-Client-Token"] = self._clientToken
+        if self._clientDpopKey is not None:
+            headers["DPoP"] = create_dpop_proof(
+                self._clientDpopKey,
+                method=method,
+                url=requestUrl,
+                gateway_token=self._clientToken,
+                workload_id=self._sessionId,
+            )
         return headers
 
     def _gatewayKeyHeaders(self) -> Dict[str, str]:
@@ -914,10 +936,12 @@ class ClientGateway:
             Registration response with session_id, client_token, policy_version.
         """
         client = self._getHttpClient()
+        dpopKey = self._clientDpopKey or DpopKey.generate()
         body = {
             "platform": platform,
             "version": version,
             "device_fingerprint": device_fingerprint,
+            "device_public_jwk": dpopKey.public_jwk,
         }
         try:
             resp = await client.post(
@@ -931,6 +955,7 @@ class ClientGateway:
             # Opaque client_token is session material — do not replace JWT Bearer.
             if data.get("client_token"):
                 self._clientToken = str(data["client_token"])
+                self._clientDpopKey = dpopKey
             # Register response is not a policy bundle unless policies are present.
             if isinstance(data.get("policies"), list):
                 self._policyCache = data
@@ -963,11 +988,12 @@ class ClientGateway:
 
         client = self._getHttpClient()
         params = {"session_id": self._sessionId}
+        requestUrl = f"{self._baseUrl}/api/v1/gateway/client/policy"
         try:
             resp = await client.get(
-                f"{self._baseUrl}/api/v1/gateway/client/policy",
+                requestUrl,
                 params=params,
-                headers=self._authHeaders(),
+                headers=self._clientSessionHeaders("GET", requestUrl),
             )
             self._raiseHttpError(resp, "Policy sync")
             data = resp.json()
@@ -1012,12 +1038,13 @@ class ClientGateway:
         client = self._getHttpClient()
         enriched = [enrich_client_event(evt, self._sessionId) for evt in events]
         body = {"session_id": self._sessionId, "events": enriched}
+        requestUrl = f"{self._baseUrl}/api/v1/gateway/client/events"
         try:
             resp = await client.post(
-                f"{self._baseUrl}/api/v1/gateway/client/events",
+                requestUrl,
                 json=body,
                 params={"session_id": self._sessionId},
-                headers=self._authHeaders(),
+                headers=self._clientSessionHeaders("POST", requestUrl),
             )
             self._raiseHttpError(resp, "Event upload")
             data = resp.json()
@@ -1029,6 +1056,43 @@ class ClientGateway:
             logger.error("ClientGateway.uploadEvents failed: %s", exc)
             raise GatewayApiError(f"Event upload failed: {exc}") from exc
 
+    async def reportMcpToolCall(
+        self,
+        tool_name: str,
+        mcp_server: str,
+    ) -> Dict[str, Any]:
+        """Submit a bounded tool-call observation without args or results.
+
+        This is an opt-in telemetry hook, not an authorization or enforcement
+        point. Calls requiring enforcement must use the Gateway MCP proxy.
+        """
+        safeToolName = str(tool_name or "")[:128]
+        safeMcpServer = str(mcp_server or "")[:128]
+        return await self.uploadEvents(
+            [
+                {
+                    "event_type": "tool_call",
+                    "decision": "monitor",
+                    "channel": "mcp_tool_call",
+                    "input": {
+                        "context": {
+                            "tool_name": safeToolName,
+                            "mcp_server": safeMcpServer,
+                            "instrumentation": "python_sdk",
+                        }
+                    },
+                    "evidence": [
+                        {
+                            "type": "mcp_tool_call_observation",
+                            "tool_name": safeToolName,
+                            "mcp_server": safeMcpServer,
+                            "source": "python_sdk",
+                        }
+                    ],
+                }
+            ]
+        )
+
     async def heartbeat(self) -> Dict[str, Any]:
         """Send a heartbeat to update last_seen_at.
 
@@ -1038,11 +1102,12 @@ class ClientGateway:
         if not self._sessionId:
             raise GatewayApiError("No active session — call register() first", 422)
         client = self._getHttpClient()
+        requestUrl = f"{self._baseUrl}/api/v1/gateway/client/heartbeat"
         try:
             resp = await client.post(
-                f"{self._baseUrl}/api/v1/gateway/client/heartbeat",
+                requestUrl,
                 params={"session_id": self._sessionId},
-                headers=self._authHeaders(),
+                headers=self._clientSessionHeaders("POST", requestUrl),
             )
             self._raiseHttpError(resp, "Heartbeat")
             return resp.json()
