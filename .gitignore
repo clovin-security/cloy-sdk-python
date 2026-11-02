@@ -1,8 +1,15 @@
 dist/
 *.egg-info/
 __pycache__/
+**/__pycache__/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
 *.whl
 .DS_Store
+**/.DS_Store
+.serena/
+**/.serena/
+.cursor/
+**/.cursor/
+.playwright-mcp/
