@@ -114,6 +114,7 @@ class TestEvaluateAction:
     async def test_stale_policy_offline_fails_closed_for_high_risk(self) -> None:
         gw = _gateway()
         gw._sessionId = "sess-1"
+        gw._clientToken = "client-token"
         gw._policyCache = {"policies": [], "version": "1", "ttl_seconds": 300}
         import time
 
@@ -128,6 +129,7 @@ class TestEvaluateAction:
     async def test_no_policy_at_all_offline_fails_closed_for_high_risk(self) -> None:
         gw = _gateway()
         gw._sessionId = "sess-1"
+        gw._clientToken = "client-token"
         gw._client = MagicMock()
         gw._client.is_closed = False
         gw._client.get = AsyncMock(side_effect=GatewayApiError("offline", 0))
@@ -141,6 +143,7 @@ class TestOfflineEventQueue:
     async def test_transport_failure_requeues_batch(self) -> None:
         gw = _gateway()
         gw._sessionId = "sess-1"
+        gw._clientToken = "client-token"
         gw.queueEvent({"event_type": "input_check", "decision": "block"})
         assert len(gw._eventBatch) == 1
 
@@ -156,6 +159,7 @@ class TestOfflineEventQueue:
     async def test_permanent_rejection_does_not_requeue(self) -> None:
         gw = _gateway()
         gw._sessionId = "sess-1"
+        gw._clientToken = "client-token"
         gw.queueEvent({"event_type": "input_check", "decision": "warn"})
         gw._client = MagicMock()
         gw._client.is_closed = False
@@ -167,6 +171,7 @@ class TestOfflineEventQueue:
     async def test_requeue_respects_max_queue_bound(self) -> None:
         gw = _gateway()
         gw._sessionId = "sess-1"
+        gw._clientToken = "client-token"
         gw._eventBatch = [{"event_type": "e", "decision": "warn"}] * (
             _MAX_QUEUED_EVENTS + 60
         )
@@ -190,6 +195,7 @@ class TestHeartbeatLifecycle:
     async def test_start_stop_roundtrip(self) -> None:
         gw = _gateway()
         gw._sessionId = "sess-1"
+        gw._clientToken = "client-token"
         gw.heartbeat = AsyncMock(return_value={})
         gw.getPolicy = AsyncMock(return_value={"policies": []})
         gw.maybeFlushEvents = AsyncMock(return_value=None)
@@ -201,6 +207,7 @@ class TestHeartbeatLifecycle:
     async def test_close_stops_heartbeat(self) -> None:
         gw = _gateway()
         gw._sessionId = "sess-1"
+        gw._clientToken = "client-token"
         await gw.startHeartbeat(intervalSeconds=0.05)
         gw._client = MagicMock()
         gw._client.is_closed = True

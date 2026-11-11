@@ -54,6 +54,7 @@ async def test_get_policy_requires_session_id() -> None:
 async def test_get_policy_maps_403_feature_flag() -> None:
     gw = ClientGateway(base_url="https://api.example.test", token="jwt-user")
     gw._sessionId = "sess-1"
+    gw._clientToken = "client-token"
     mockResp = MagicMock()
     mockResp.is_success = False
     mockResp.status_code = 403
@@ -81,6 +82,7 @@ async def test_get_policy_maps_403_feature_flag() -> None:
 async def test_upload_events_includes_session_id_query() -> None:
     gw = ClientGateway(base_url="https://api.example.test", token="jwt-user")
     gw._sessionId = "sess-1"
+    gw._clientToken = "client-token"
     mockResp = MagicMock()
     mockResp.is_success = True
     mockResp.status_code = 200
@@ -123,6 +125,7 @@ def test_gateway_key_uses_proxy_key_not_client_token() -> None:
 async def test_heartbeat_maps_404() -> None:
     gw = ClientGateway(base_url="https://api.example.test", token="jwt-user")
     gw._sessionId = "sess-missing"
+    gw._clientToken = "client-token"
     mockResp = MagicMock()
     mockResp.is_success = False
     mockResp.status_code = 404

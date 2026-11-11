@@ -28,6 +28,7 @@ def _spool_path() -> str:
 def _gateway() -> ClientGateway:
     gw = ClientGateway(base_url="https://api.example.test", token="jwt-user")
     gw._sessionId = "sess-1"
+    gw._clientToken = "client-token"
     return gw
 
 

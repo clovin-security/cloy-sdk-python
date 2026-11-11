@@ -75,6 +75,7 @@ def test_format_http_error_names_gateway() -> None:
 async def test_gateway_403_surfaces_gateway_module() -> None:
     gw = ClientGateway(base_url="https://api.example.test", token="jwt-user")
     gw._sessionId = "sess-1"
+    gw._clientToken = "client-token"
     mock_resp = MagicMock()
     mock_resp.is_success = False
     mock_resp.status_code = 403
