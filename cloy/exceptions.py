@@ -163,3 +163,7 @@ class ProxyError(Exception):
 
     def __repr__(self) -> str:
         return f"ProxyError(message={self.message!r})"
+
+
+class CloyNotSupportedError(NotImplementedError):
+    """The SDK method has no API-key route on the platform (the matching route exists only for signed-in dashboard sessions, or not at all)."""

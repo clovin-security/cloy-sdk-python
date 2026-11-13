@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator, Literal, Optional
 
 from .auth import build_auth_headers, is_pipeline_api_key
+from .exceptions import CloyNotSupportedError
 from .constants import (
     DEFAULT_BASE_URL,
     DEFAULT_TIMEOUT,
@@ -705,21 +706,33 @@ class CloyClient:
     def create_webhook(
         self,
         name: str,
-        url: str,
         trigger_type: str,
         persona: str,
-        target_template: str,
+        target: Optional[str] = None,
         enabled: bool = True,
+        config: Optional[dict[str, Any]] = None,
+        source_filter: Optional[str] = None,
+        url: Optional[str] = None,
+        target_template: Optional[str] = None,
     ) -> WebhookResult:
-        """Register a webhook for CI/CD integration."""
+        """Register a webhook for CI/CD integration (POST /pipeline/webhooks: name, triggerType, persona, target).
+
+        ``target_template`` is the former keyword for ``target``; ``url`` is accepted and ignored (the API issues the trigger URL).
+        """
+        resolved_target = target or target_template
+        if not resolved_target:
+            raise ValueError("create_webhook requires target (the default target for triggered runs)")
         body: dict[str, Any] = {
             "name": name,
-            "url": url,
             "triggerType": trigger_type,
             "persona": persona,
-            "targetTemplate": target_template,
+            "target": resolved_target,
             "enabled": enabled,
         }
+        if config:
+            body["config"] = config
+        if source_filter:
+            body["sourceFilter"] = source_filter
         resp = self._request("POST", "/webhooks", body)
         return WebhookResult.from_dict(resp.get("data", resp))
 
@@ -848,10 +861,7 @@ class CloyClient:
             dict with keys: baseline, target, newFindings, fixedFindings,
             regressedFindings, unchanged, summary
         """
-        resp = self._request(
-            "GET", "/runs/compare", params={"runId1": run_id1, "runId2": run_id2}
-        )
-        return resp.get("data", resp)
+        raise CloyNotSupportedError("compare_runs is not available with an API key: the platform has no API-key route for it (dashboard sessions only, or not implemented)")
 
     def retry_run(self, run_id: str, **overrides: Any) -> dict[str, Any]:
         """Retry a failed or cancelled pipeline run with the same parameters.
@@ -863,9 +873,7 @@ class CloyClient:
         Returns:
             dict with keys: runId, status, etc.
         """
-        body = {_camel(k): v for k, v in overrides.items() if v is not None}
-        resp = self._request("POST", f"/runs/{run_id}/retry", body)
-        return resp.get("data", resp)
+        raise CloyNotSupportedError("retry_run is not available with an API key: the platform has no API-key route for it (dashboard sessions only, or not implemented)")
 
     def export_findings(
         self,
@@ -881,10 +889,7 @@ class CloyClient:
         Returns:
             String content of the exported findings.
         """
-        resp = self._request(
-            "GET", f"/runs/{run_id}/export", params={"format": format}
-        )
-        return resp.get("data", {}).get("content", "")
+        raise CloyNotSupportedError("export_findings is not available with an API key: the platform has no API-key route for it (dashboard sessions only, or not implemented)")
 
     @staticmethod
     def to_csv(result: RunResult) -> str:
@@ -951,21 +956,15 @@ class CloyClient:
         self, strategy: str, configs: list[dict[str, Any]],
     ) -> str:
         """Create a new agent swarm and return the swarm ID."""
-        resp = self._request(
-            "POST", "/core/agents/swarms",
-            {"strategy": strategy, "configs": configs},
-        )
-        return resp.get("data", resp).get("swarmId", "")
+        raise CloyNotSupportedError("create_swarm is not available with an API key: the platform has no API-key route for it (dashboard sessions only, or not implemented)")
 
     def run_swarm(self, swarm_id: str) -> dict[str, Any]:
         """Execute a swarm and return aggregated results."""
-        resp = self._request("POST", f"/core/agents/swarms/{swarm_id}/run")
-        return resp.get("data", resp)
+        raise CloyNotSupportedError("run_swarm is not available with an API key: the platform has no API-key route for it (dashboard sessions only, or not implemented)")
 
     def get_swarm(self, swarm_id: str) -> dict[str, Any]:
         """Get swarm status and results."""
-        resp = self._request("GET", f"/core/agents/swarms/{swarm_id}")
-        return resp.get("data", resp)
+        raise CloyNotSupportedError("get_swarm is not available with an API key: the platform has no API-key route for it (dashboard sessions only, or not implemented)")
 
     # =========================================================================
     # SESSIONS
@@ -973,14 +972,11 @@ class CloyClient:
 
     def get_session_share_url(self, session_id: str) -> str:
         """Get shareable URL for a live session."""
-        resp = self._request("POST", f"/core/agents/sessions/{session_id}/share")
-        return resp.get("data", resp).get("share_url", "")
+        raise CloyNotSupportedError("get_session_share_url is not available with an API key: the platform has no API-key route for it (dashboard sessions only, or not implemented)")
 
     def list_active_sessions(self, tenant_id: Optional[str] = None) -> list[dict[str, Any]]:
         """List currently running agent sessions."""
-        params = {"tenantId": tenant_id} if tenant_id else {}
-        resp = self._request("GET", "/core/agents/sessions/active", params=params)
-        return resp.get("data", resp).get("sessions", [])
+        raise CloyNotSupportedError("list_active_sessions is not available with an API key: the platform has no API-key route for it (dashboard sessions only, or not implemented)")
 
     # =========================================================================
     # SCHEDULES
@@ -988,18 +984,15 @@ class CloyClient:
 
     def create_schedule(self, config: dict[str, Any]) -> str:
         """Create a scheduled agent run. Returns schedule ID."""
-        resp = self._request("POST", "/core/agents/schedules", config)
-        return resp.get("data", resp).get("scheduleId", "")
+        raise CloyNotSupportedError("create_schedule is not available with an API key: the platform has no API-key route for it (dashboard sessions only, or not implemented)")
 
     def list_schedules(self, tenant_id: Optional[str] = None) -> list[dict[str, Any]]:
         """List scheduled runs."""
-        params = {"tenantId": tenant_id} if tenant_id else {}
-        resp = self._request("GET", "/core/agents/schedules", params=params)
-        return resp.get("data", resp).get("schedules", [])
+        raise CloyNotSupportedError("list_schedules is not available with an API key: the platform has no API-key route for it (dashboard sessions only, or not implemented)")
 
     def delete_schedule(self, schedule_id: str) -> None:
         """Delete a schedule."""
-        self._request("DELETE", f"/core/agents/schedules/{schedule_id}")
+        raise CloyNotSupportedError("delete_schedule is not available with an API key: the platform has no API-key route for it (dashboard sessions only, or not implemented)")
 
 
 # =============================================================================
@@ -1493,10 +1486,7 @@ class AsyncCloyClient:
             dict with keys: baseline, target, newFindings, fixedFindings,
             regressedFindings, unchanged, summary
         """
-        resp = await self._request(
-            "GET", "/runs/compare", params={"runId1": run_id1, "runId2": run_id2}
-        )
-        return resp.get("data", resp)
+        raise CloyNotSupportedError("compare_runs is not available with an API key: the platform has no API-key route for it (dashboard sessions only, or not implemented)")
 
     async def retry_run(self, run_id: str, **overrides: Any) -> dict[str, Any]:
         """Retry a failed or cancelled pipeline run with the same parameters (async).
@@ -1508,9 +1498,7 @@ class AsyncCloyClient:
         Returns:
             dict with keys: runId, status, etc.
         """
-        body = {_camel(k): v for k, v in overrides.items() if v is not None}
-        resp = await self._request("POST", f"/runs/{run_id}/retry", body)
-        return resp.get("data", resp)
+        raise CloyNotSupportedError("retry_run is not available with an API key: the platform has no API-key route for it (dashboard sessions only, or not implemented)")
 
     async def export_findings(self, run_id: str, format: str = "json") -> str:
         """Export findings from a completed run as a string (async).
@@ -1522,10 +1510,7 @@ class AsyncCloyClient:
         Returns:
             String content of the exported findings.
         """
-        resp = await self._request(
-            "GET", f"/runs/{run_id}/export", params={"format": format}
-        )
-        return resp.get("data", {}).get("content", "")
+        raise CloyNotSupportedError("export_findings is not available with an API key: the platform has no API-key route for it (dashboard sessions only, or not implemented)")
 
     async def get_metrics(self) -> dict[str, Any]:
         """Get pipeline usage metrics for the tenant (async).
@@ -1561,11 +1546,7 @@ class AsyncCloyClient:
         Returns:
             Swarm ID string.
         """
-        resp = await self._request(
-            "POST", "/core/agents/swarms",
-            {"strategy": strategy, "configs": configs},
-        )
-        return resp.get("data", resp).get("swarmId", "")
+        raise CloyNotSupportedError("create_swarm is not available with an API key: the platform has no API-key route for it (dashboard sessions only, or not implemented)")
 
     async def run_swarm(self, swarm_id: str) -> dict[str, Any]:
         """Execute a swarm and return aggregated results (async).
@@ -1576,8 +1557,7 @@ class AsyncCloyClient:
         Returns:
             dict with aggregated swarm results.
         """
-        resp = await self._request("POST", f"/core/agents/swarms/{swarm_id}/run")
-        return resp.get("data", resp)
+        raise CloyNotSupportedError("run_swarm is not available with an API key: the platform has no API-key route for it (dashboard sessions only, or not implemented)")
 
     async def get_swarm(self, swarm_id: str) -> dict[str, Any]:
         """Get swarm status and results (async).
@@ -1588,8 +1568,7 @@ class AsyncCloyClient:
         Returns:
             dict with swarm status and results.
         """
-        resp = await self._request("GET", f"/core/agents/swarms/{swarm_id}")
-        return resp.get("data", resp)
+        raise CloyNotSupportedError("get_swarm is not available with an API key: the platform has no API-key route for it (dashboard sessions only, or not implemented)")
 
     # =========================================================================
     # SESSIONS
@@ -1604,8 +1583,7 @@ class AsyncCloyClient:
         Returns:
             Shareable URL string.
         """
-        resp = await self._request("POST", f"/core/agents/sessions/{session_id}/share")
-        return resp.get("data", resp).get("share_url", "")
+        raise CloyNotSupportedError("get_session_share_url is not available with an API key: the platform has no API-key route for it (dashboard sessions only, or not implemented)")
 
     async def list_active_sessions(self, tenant_id: Optional[str] = None) -> list[dict[str, Any]]:
         """List currently running agent sessions (async).
@@ -1616,9 +1594,7 @@ class AsyncCloyClient:
         Returns:
             List of active session dicts.
         """
-        params = {"tenantId": tenant_id} if tenant_id else {}
-        resp = await self._request("GET", "/core/agents/sessions/active", params=params)
-        return resp.get("data", resp).get("sessions", [])
+        raise CloyNotSupportedError("list_active_sessions is not available with an API key: the platform has no API-key route for it (dashboard sessions only, or not implemented)")
 
     # =========================================================================
     # SCHEDULES
@@ -1633,8 +1609,7 @@ class AsyncCloyClient:
         Returns:
             Schedule ID string.
         """
-        resp = await self._request("POST", "/core/agents/schedules", config)
-        return resp.get("data", resp).get("scheduleId", "")
+        raise CloyNotSupportedError("create_schedule is not available with an API key: the platform has no API-key route for it (dashboard sessions only, or not implemented)")
 
     async def list_schedules(self, tenant_id: Optional[str] = None) -> list[dict[str, Any]]:
         """List scheduled runs (async).
@@ -1645,9 +1620,7 @@ class AsyncCloyClient:
         Returns:
             List of schedule dicts.
         """
-        params = {"tenantId": tenant_id} if tenant_id else {}
-        resp = await self._request("GET", "/core/agents/schedules", params=params)
-        return resp.get("data", resp).get("schedules", [])
+        raise CloyNotSupportedError("list_schedules is not available with an API key: the platform has no API-key route for it (dashboard sessions only, or not implemented)")
 
     async def delete_schedule(self, schedule_id: str) -> None:
         """Delete a schedule (async).
@@ -1655,7 +1628,7 @@ class AsyncCloyClient:
         Args:
             schedule_id: ID of the schedule to delete.
         """
-        await self._request("DELETE", f"/core/agents/schedules/{schedule_id}")
+        raise CloyNotSupportedError("delete_schedule is not available with an API key: the platform has no API-key route for it (dashboard sessions only, or not implemented)")
 
 
 # =============================================================================

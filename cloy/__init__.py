@@ -118,6 +118,7 @@ from .dpop import (
     create_dpop_proof,
 )
 from .exceptions import (
+    CloyNotSupportedError,
     CloyApiError,
     PipelineLimitExceededError,
     SubscriptionRequiredError,
@@ -218,6 +219,7 @@ __all__ = [
     "SDK_VERSION",
     # Errors
     "CloyApiError",
+    "CloyNotSupportedError",
     "PipelineLimitExceededError",
     "SubscriptionRequiredError",
     "InsufficientPermissionsError",
