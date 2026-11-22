@@ -238,6 +238,7 @@ class WebhookResult:
     secret: str
     enabled: bool
     trigger_type: str
+    raw: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "WebhookResult":
@@ -247,7 +248,15 @@ class WebhookResult:
             secret=d.get("secret", ""),
             enabled=d.get("enabled", True),
             trigger_type=d.get("triggerType", ""),
+            raw=dict(d),
         )
+
+    # list_webhooks used to return raw dicts keyed by the API's camelCase names; keep that access working.
+    def __getitem__(self, key: str) -> Any:
+        return self.raw[key]
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self.raw.get(key, default)
 
 
 # =============================================================================
@@ -736,10 +745,10 @@ class CloyClient:
         resp = self._request("POST", "/webhooks", body)
         return WebhookResult.from_dict(resp.get("data", resp))
 
-    def list_webhooks(self) -> list[dict[str, Any]]:
-        """List all registered webhooks for the tenant."""
+    def list_webhooks(self) -> list[WebhookResult]:
+        """List all registered webhooks for the tenant (same type as create_webhook; the secret is only returned at creation)."""
         resp = self._request("GET", "/webhooks")
-        return resp.get("data", {}).get("webhooks", [])
+        return [WebhookResult.from_dict(row) for row in resp.get("data", {}).get("webhooks", [])]
 
     def delete_webhook(self, webhook_id: str) -> None:
         """Delete a registered webhook."""

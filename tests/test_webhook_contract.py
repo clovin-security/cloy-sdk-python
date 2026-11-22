@@ -42,3 +42,18 @@ def test_create_webhook_requires_a_target(monkeypatch):
     client, _ = _client(monkeypatch)
     with pytest.raises(ValueError):
         client.create_webhook(name="ci", trigger_type="manual", persona="pentester")
+
+
+def test_list_webhooks_returns_the_same_type_as_create_webhook(monkeypatch):
+    # BUG-1113: create_webhook returned WebhookResult(webhook_id) but list_webhooks returned raw dicts keyed webhookId
+    from cloy import client as client_module
+
+    client = CloyClient(api_key="cloy_live_" + "a" * 40, base_url="http://127.0.0.1:1")
+    row = {"webhookId": "w1", "endpointUrl": "https://x/h", "enabled": False, "triggerType": "manual", "name": "n"}
+    monkeypatch.setattr(client, "_request", lambda *a, **k: {"data": {"webhooks": [row]}})
+    items = client.list_webhooks()
+    assert isinstance(items[0], client_module.WebhookResult)
+    assert items[0].webhook_id == "w1" and items[0].enabled is False and items[0].trigger_type == "manual"
+    assert items[0].secret == ""  # the secret is shown once at creation, never in the list
+    assert items[0]["webhookId"] == "w1"  # old dict-style access keeps working
+    assert items[0].get("name") == "n"
