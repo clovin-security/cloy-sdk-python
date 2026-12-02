@@ -30,7 +30,7 @@ import httpx
 
 from .auth import build_auth_headers
 from .constants import DEFAULT_BASE_URL, DEFAULT_TIMEOUT, USER_AGENT
-from .exceptions import VpnApiError
+from .exceptions import CloyNotSupportedError, VpnApiError
 from .http_utils import (
     build_request_headers,
     parse_response_json,
@@ -343,7 +343,7 @@ class VpnClient:
         Returns:
             dict with operation result.
         """
-        resp = self._request("POST", "/disconnect", {"providerId": provider_id})
+        resp = self._request("POST", f"/disconnect/{provider_id}")
         return resp.get("data", resp)
 
     def get_status(self, provider_id: str) -> VpnStatus:
@@ -408,7 +408,7 @@ class VpnClient:
         Returns:
             dict with operation result.
         """
-        resp = self._request("POST", "/routes", {"providerId": provider_id, "cidr": cidr})
+        resp = self._request("POST", "/route", {"providerId": provider_id, "cidr": cidr})
         return resp.get("data", resp)
 
     def configure_dns(self, provider_id: str, servers: list[str]) -> dict[str, Any]:
@@ -434,8 +434,22 @@ class VpnClient:
         Returns:
             dict with keys: connections (list), total (int)
         """
-        resp = self._request("GET", "/connections")
-        return resp.get("data", resp)
+        resp = self._request("GET", "/profiles")
+        profiles = resp.get("profiles")
+        if not isinstance(profiles, list):
+            raise VpnApiError("VPN profiles response missing profiles array", 502, resp)
+        connections = [
+            {
+                "providerId": str(p.get("providerId")),
+                "providerName": str(p.get("providerName") or p.get("providerId")),
+                "status": str(p.get("status") or "unknown"),
+                "assignedIp": p.get("assignedIp"),
+                "connectedAt": p.get("connectedAt"),
+                "tunnelName": p.get("tunnelName"),
+            }
+            for p in profiles
+        ]
+        return {"connections": connections, "total": resp.get("count", len(connections))}
 
     def test_reachability(
         self,
@@ -457,15 +471,10 @@ class VpnClient:
         Returns:
             dict with keys: reachable, latencyMs, target, resolvedIp, error
         """
-        body: dict[str, Any] = {
-            "providerId": provider_id,
-            "target": target,
-            "timeoutMs": timeout_ms,
-        }
-        if port is not None:
-            body["port"] = port
-        resp = self._request("POST", "/reachability", body)
-        return resp.get("data", resp)
+        raise CloyNotSupportedError(
+            "test_reachability is not available: the VPN API has no reachability route "
+            "(/api/v1/integrations/vpn)"
+        )
 
     # =========================================================================
     # ROUTES
@@ -480,8 +489,10 @@ class VpnClient:
         Returns:
             dict with keys: providerId, routes (list[{cidr, addedAt, description}])
         """
-        resp = self._request("GET", f"/routes/{provider_id}")
-        return resp.get("data", resp)
+        raise CloyNotSupportedError(
+            "list_routes is not available: the VPN API has no route listing "
+            "(/api/v1/integrations/vpn)"
+        )
 
     def remove_route(self, provider_id: str, cidr: str) -> dict[str, Any]:
         """Remove a specific CIDR route from the VPN tunnel.
@@ -493,8 +504,10 @@ class VpnClient:
         Returns:
             dict with operation result.
         """
-        resp = self._request("DELETE", "/routes", {"providerId": provider_id, "cidr": cidr})
-        return resp.get("data", resp)
+        raise CloyNotSupportedError(
+            "remove_route is not available: the VPN API has no route removal "
+            "(/api/v1/integrations/vpn)"
+        )
 
     # =========================================================================
     # HEALTH
@@ -507,7 +520,20 @@ class VpnClient:
             dict with keys: status ("ok"|"degraded"|"error"), activeTunnels,
             supportedProviders, message
         """
-        resp = self._request("GET", "/health")
+        raise CloyNotSupportedError(
+            "get_health is not available: use health_check(provider_id) -> POST /health/{provider_id}"
+        )
+
+    def health_check(self, provider_id: str) -> dict[str, Any]:
+        """Run the provider health check (POST /health/{provider_id}).
+
+        Args:
+            provider_id: VPN provider ID.
+
+        Returns:
+            dict with the operation result.
+        """
+        resp = self._request("POST", f"/health/{provider_id}")
         return resp.get("data", resp)
 
     # =========================================================================

@@ -44,8 +44,8 @@ mitmproxy = [
 [project.urls]
 Homepage = "https://clovinsec.com"
 Documentation = "https://docs.clovinsec.com/sdk"
-Repository = "https://github.com/ClovinSecurity/cloy-sdk"
-Issues = "https://github.com/ClovinSecurity/cloy-sdk/issues"
+Repository = "https://github.com/clovin-security/cloy-sdk-python"
+Issues = "https://github.com/clovin-security/cloy-sdk-python/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["cloy"]
