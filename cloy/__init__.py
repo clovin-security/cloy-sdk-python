@@ -28,7 +28,7 @@ Modules:
 
 Usage:
   from cloy import CloyClient
-  client = CloyClient(api_key="cloy_sk_live_...")
+  client = CloyClient(api_key="cloy_live_...")
   result = client.run_and_wait(persona="pentester", target="https://example.com")
 
 Note:
