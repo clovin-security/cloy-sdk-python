@@ -9,7 +9,9 @@ attestation, or an explicit workload/identity-context field does.
 from __future__ import annotations
 
 import json
-from typing import Any, Mapping, Optional
+from typing import Any, Iterator, Mapping, Optional
+
+import httpx
 
 PROXY_IDENTITY_SCOPE = "tool:call"
 
@@ -122,7 +124,29 @@ def merge_proxy_identity_headers(
     return {**identity, **dict(base)}
 
 
+class ProxyIdentityAuth(httpx.Auth):
+    """httpx auth hook that injects the identity headers on every request.
+
+    Pass as ``httpx.Client(auth=ProxyIdentityAuth(...))`` (or per request).
+    Headers already on the request win, so a caller can still override one.
+    Nothing is added when ``workload_id`` is empty.
+    """
+
+    def __init__(self, **identity: Any) -> None:
+        self._identity = dict(identity)
+
+    def auth_flow(self, request: httpx.Request) -> Iterator[httpx.Request]:
+        injected = merge_proxy_identity_headers(
+            {key: value for key, value in request.headers.items()}, **self._identity
+        )
+        for key, value in injected.items():
+            if key not in request.headers:
+                request.headers[key] = value
+        yield request
+
+
 __all__ = [
+    "ProxyIdentityAuth",
     "PROXY_IDENTITY_SCOPE",
     "PROXY_IDENTITY_REQUEST_SCHEMA",
     "build_proxy_identity_headers",

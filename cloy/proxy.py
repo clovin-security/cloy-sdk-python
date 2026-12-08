@@ -48,6 +48,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 from urllib.parse import urlparse, urlencode, parse_qs
 
+from .auth import is_mcp_token, is_pipeline_api_key
 from .exceptions import ProxyError
 
 logger = logging.getLogger(__name__)
@@ -169,7 +170,16 @@ class ProxyClient:
     # =========================================================================
 
     def start(self) -> None:
-        """Start the proxy — opens WebSocket connection and begins flush loop."""
+        """Start the proxy — opens WebSocket connection and begins flush loop.
+
+        Raises:
+            ValueError: If session_token is an MCP token or a platform API key.
+        """
+        token = (self._config.session_token or "").strip()
+        if is_mcp_token(token) or is_pipeline_api_key(token):
+            raise ValueError(
+                "ProxyClient takes an extension token (cloy_ext_*) or a user JWT, not an MCP token or API key"
+            )
         self._stop_event.clear()
         self._ws_thread = threading.Thread(target=self._ws_connect_loop, daemon=True)
         self._ws_thread.start()

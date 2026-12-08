@@ -76,6 +76,27 @@ def is_extension_token(token: str) -> bool:
     return token.startswith("cloy_ext_")
 
 
+def assert_rest_credential(api_key: str | None = None, bearer_token: str | None = None) -> None:
+    """Refuse a credential type REST routes never accept.
+
+    Args:
+        api_key: Value passed as the API key.
+        bearer_token: Value passed as the bearer token.
+
+    Raises:
+        ValueError: For an MCP token (``cloy_mcp_*``) or an extension token (``cloy_ext_*``).
+    """
+    for value in ((api_key or "").strip(), (bearer_token or "").strip()):
+        if is_mcp_token(value):
+            raise ValueError(
+                "A cloy_mcp_* token works only with McpProtocolClient; use a user JWT or a platform API key"
+            )
+        if is_extension_token(value):
+            raise ValueError(
+                "A cloy_ext_* extension token works only on the extension WebSocket; use a user JWT or a platform API key"
+            )
+
+
 def build_auth_headers(
     *,
     api_key: str | None = None,
@@ -96,8 +117,9 @@ def build_auth_headers(
         dict with the appropriate authentication header.
 
     Raises:
-        ValueError: If neither api_key nor bearer_token is provided.
+        ValueError: If neither api_key nor bearer_token is provided, or one is an MCP / extension token.
     """
+    assert_rest_credential(api_key, bearer_token)
     key = (api_key or "").strip()
     bearer = (bearer_token or "").strip()
 

@@ -968,6 +968,69 @@ class ClientGateway:
             logger.error("ClientGateway.register failed: %s", exc)
             raise GatewayApiError(f"Registration failed: {exc}", 0) from exc
 
+    async def getApprovalStatus(self, approvalId: str) -> Dict[str, Any]:
+        """Read one gateway HITL approval (``GET /api/v1/gateway/hitl/{id}/status``).
+
+        Raises:
+            GatewayApiError: 404 when the approval is unknown or belongs to another tenant, 401/403 on auth.
+        """
+        approval = str(approvalId or "").strip()
+        if not approval:
+            raise GatewayApiError("approval id is required", 422)
+        client = self._getHttpClient()
+        requestUrl = f"{self._baseUrl}/api/v1/gateway/hitl/{approval}/status"
+        resp = await client.get(requestUrl, headers=self._authHeaders())
+        self._raiseHttpError(resp, "HITL approval status")
+        data = resp.json()
+        return data if isinstance(data, dict) else {}
+
+    async def waitForApproval(
+        self,
+        approvalId: str,
+        *,
+        timeoutSeconds: float = 300.0,
+        pollSeconds: float = 2.0,
+        maxPollSeconds: float = 15.0,
+    ) -> Dict[str, Any]:
+        """Poll a deferred call's approval until a human decides, failing closed.
+
+        The caller got ``approval_required`` + ``approval_id`` from a deferred gateway decision. Returns
+        ``{"outcome": "approved"|"rejected"|"expired"|"timeout"|"unavailable", "approval": {...}}``. Only
+        ``approved`` allows the caller to resend the original request once; every other outcome (a rejected,
+        expired, already consumed or unknown approval, a timeout, repeated read failures) means do not send it.
+        Polling backs off by 1.5x up to ``maxPollSeconds``.
+        """
+        deadline = time.monotonic() + max(0.0, float(timeoutSeconds))
+        delay = max(0.05, float(pollSeconds))
+        failures = 0
+        last: Dict[str, Any] = {}
+        while True:
+            try:
+                last = await self.getApprovalStatus(approvalId)
+                failures = 0
+            except GatewayApiError as exc:
+                if exc.status_code in (401, 403, 404, 422):
+                    return {"outcome": "unavailable", "approval": last, "error": str(exc)}
+                failures += 1
+                if failures >= 3:
+                    return {"outcome": "unavailable", "approval": last, "error": str(exc)}
+            except httpx.HTTPError as exc:
+                failures += 1
+                if failures >= 3:
+                    return {"outcome": "unavailable", "approval": last, "error": str(exc)[:200]}
+            else:
+                status = str(last.get("status") or "").strip().lower()
+                if status == "approved":
+                    if last.get("consumed") is True:
+                        return {"outcome": "rejected", "approval": last, "error": "approval already used"}
+                    return {"outcome": "approved", "approval": last}
+                if status in ("rejected", "denied", "expired"):
+                    return {"outcome": "expired" if status == "expired" else "rejected", "approval": last}
+            if time.monotonic() + delay > deadline:
+                return {"outcome": "timeout", "approval": last}
+            await asyncio.sleep(delay)
+            delay = min(float(maxPollSeconds), delay * 1.5)
+
     async def getPolicy(self) -> Dict[str, Any]:
         """Fetch and cache the policy bundle. Fail-closed if backend unreachable.
 

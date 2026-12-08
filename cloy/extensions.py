@@ -28,7 +28,7 @@ import httpx
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
-from .auth import build_auth_headers
+from .auth import assert_rest_credential, build_auth_headers
 from .constants import (
     DEFAULT_BASE_URL,
     DEFAULT_TIMEOUT,
@@ -202,7 +202,11 @@ class ExtensionsClient:
 
         Args:
             token: New bearer token to use.
+
+        Raises:
+            ValueError: For an MCP or extension token; the previous credential stays in use.
         """
+        assert_rest_credential(bearer_token=token)
         self._token = token.strip()
         self._api_key = None
         for header in ("Authorization", "X-Cloy-Api-Key"):

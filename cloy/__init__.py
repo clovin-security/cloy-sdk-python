@@ -107,6 +107,7 @@ from .entitlements import (
     format_entitlement_http_error,
 )
 from .proxy_identity import (
+    ProxyIdentityAuth,
     PROXY_IDENTITY_SCOPE,
     PROXY_IDENTITY_REQUEST_SCHEMA,
     build_proxy_identity_headers,
@@ -211,7 +212,8 @@ __all__ = [
     "format_entitlement_http_error",
     "PROXY_IDENTITY_SCOPE",
     "PROXY_IDENTITY_REQUEST_SCHEMA",
-    "build_proxy_identity_headers",
+    "ProxyIdentityAuth",
+"build_proxy_identity_headers",
     "merge_proxy_identity_headers",
     "DpopKey",
     "canonicalize_htu",

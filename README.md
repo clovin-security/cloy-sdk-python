@@ -1,4 +1,4 @@
-# cloy-sdk — Clovin Security Python SDK v2.0.0
+# cloy-sdk — Clovin Security Python SDK v2.0.1
 
 [![PyPI version](https://badge.fury.io/py/cloy-sdk.svg)](https://pypi.org/project/cloy-sdk/)
 [![Python](https://img.shields.io/badge/python-3.10+-blue.svg)](https://python.org)
@@ -19,7 +19,7 @@ pip install cloy-sdk
 Private / API-hosted wheel (production path):
 
 ```bash
-pip install https://api.clovinsec.com/sdk/cloy_sdk-2.0.0-py3-none-any.whl
+pip install https://api.clovinsec.com/sdk/cloy_sdk-2.0.1-py3-none-any.whl
 ```
 
 ## Quick Start
@@ -64,6 +64,12 @@ identity.revoke_lease(lease["lease"]["leaseId"])
 The client supports lifecycle reads, lease list/inspect/revoke/renew/rotate,
 JWKS and identity trust metrics. Lease handles are sensitive; keep them in
 approved secrets storage and do not place them in logs or model prompts.
+
+## Which credential goes where
+
+REST clients take a user JWT or a platform API key (`cloy_live_*`, `cloy_test_*`). They raise `ValueError` on a
+`cloy_mcp_*` token (only `McpProtocolClient` uses it) and on a `cloy_ext_*` token (extension WebSocket only).
+`ProxyClient` takes an extension token or a user JWT.
 
 ## Package layout
 

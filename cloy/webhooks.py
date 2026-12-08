@@ -25,7 +25,7 @@ from typing import Any, Callable, Optional
 
 import httpx
 
-from .auth import build_auth_headers
+from .auth import assert_rest_credential, build_auth_headers
 from .constants import DEFAULT_BASE_URL, DEFAULT_TIMEOUT, USER_AGENT
 from .http_utils import (
     build_request_headers,
@@ -126,6 +126,7 @@ class WebhooksClient:
         Args:
             token: New bearer token to use for subsequent requests.
         """
+        assert_rest_credential(bearer_token=token)
         self._bearer_token = token
         self._api_key = None
         self._http.headers["Authorization"] = f"Bearer {token}"

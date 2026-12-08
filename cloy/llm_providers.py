@@ -21,13 +21,14 @@ Note:
 from __future__ import annotations
 
 import httpx
-from typing import Any, Literal, Optional
+from typing import Any, Literal, Optional, Union
 
 from .auth import build_auth_headers
 from .constants import DEFAULT_BASE_URL, DEFAULT_TIMEOUT, USER_AGENT
 from .http_utils import parse_response_json
 
-LlmProvider = Literal[
+# The named slugs aid completion; any slug the server's provider catalogue lists is accepted.
+LlmProvider = Union[str, Literal[
     "openai",
     "anthropic",
     "gemini",
@@ -36,7 +37,7 @@ LlmProvider = Literal[
     "cerebras",
     "openrouter",
     "aws_bedrock",
-]
+]]
 
 
 class LlmProvidersApiError(Exception):

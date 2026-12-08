@@ -25,7 +25,7 @@ import time
 import httpx
 from typing import Any, Callable, Optional
 
-from .auth import build_auth_headers
+from .auth import assert_rest_credential, build_auth_headers
 from .constants import (
     DEFAULT_BASE_URL,
     DEFAULT_TIMEOUT,
@@ -125,6 +125,7 @@ class FindingRoutesClient:
         Args:
             token: New bearer token to use for subsequent requests.
         """
+        assert_rest_credential(bearer_token=token)
         self._token = token
         self._http.headers.update(build_auth_headers(bearer_token=token))
 
