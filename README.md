@@ -1,4 +1,4 @@
-# cloy-sdk — Clovin Security Python SDK v2.0.1
+# cloy-sdk — Clovin Security Python SDK v1.0.0
 
 [![PyPI version](https://badge.fury.io/py/cloy-sdk.svg)](https://pypi.org/project/cloy-sdk/)
 [![Python](https://img.shields.io/badge/python-3.10+-blue.svg)](https://python.org)
@@ -14,12 +14,6 @@ Python or CI/CD.
 
 ```bash
 pip install cloy-sdk
-```
-
-Private / API-hosted wheel (production path):
-
-```bash
-pip install https://api.clovinsec.com/sdk/cloy_sdk-2.0.1-py3-none-any.whl
 ```
 
 ## Quick Start
@@ -86,8 +80,7 @@ REST clients take a user JWT or a platform API key (`cloy_live_*`, `cloy_test_*`
 ## Documentation
 
 - [SDK overview](https://docs.clovinsec.com/sdk)
-- Source SSOT: `CLOY/plugin-zone/cloy-sdk-python/`
-- Platform docs: `00-A-DOCS/MODULES/APP/PLUGINS/SDK.md`
+- Source: <https://github.com/clovin-security/cloy-sdk-python>
 
 ## License
 

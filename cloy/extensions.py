@@ -44,6 +44,7 @@ from .http_utils import (
 )
 
 BASE_PATH = "/api/v1/integrations/extensions"
+_NO_REMOTE_COMMANDS = "The extensions API has no remote browser commands"
 
 
 # =============================================================================
@@ -335,7 +336,7 @@ class ExtensionsClient:
         Args:
             session_id: Session ID to terminate.
         """
-        self._request("POST", f"/sessions/{session_id}/end")
+        self._request("DELETE", f"/sessions/{session_id}")
 
     def list_sessions(
         self,
@@ -373,7 +374,8 @@ class ExtensionsClient:
         Returns:
             dict with operation result.
         """
-        resp = self._request("POST", f"/sessions/{session_id}/activity", {"events": events})
+        tagged = [{**event, "sessionId": session_id} for event in events]
+        resp = self._request("POST", "/activity", {"events": tagged})
         return resp.get("data", {})
 
     def query_activity(
@@ -478,6 +480,7 @@ class ExtensionsClient:
             "persona": persona,
             "target": target,
             "scanType": scan_type,
+            "sessionId": session_id,
         }
         if max_iterations is not None:
             body["maxIterations"] = max_iterations
@@ -487,7 +490,7 @@ class ExtensionsClient:
             body["scope"] = scope
         if metadata:
             body["metadata"] = metadata
-        resp = self._request("POST", f"/sessions/{session_id}/agent-run", body)
+        resp = self._request("POST", "/agents/run", body)
         return AgentRunStatus.from_dict(resp.get("data", resp))
 
     def get_agent_run_status(self, session_id: str, run_id: str) -> AgentRunStatus:
@@ -500,7 +503,7 @@ class ExtensionsClient:
         Returns:
             AgentRunStatus with current status.
         """
-        resp = self._request("GET", f"/sessions/{session_id}/agent-runs/{run_id}")
+        resp = self._request("GET", f"/agents/{run_id}/status")
         return AgentRunStatus.from_dict(resp.get("data", resp))
 
     def get_agent_run_results(self, session_id: str, run_id: str) -> dict[str, Any]:
@@ -513,7 +516,7 @@ class ExtensionsClient:
         Returns:
             dict with run results and findings.
         """
-        resp = self._request("GET", f"/sessions/{session_id}/agent-runs/{run_id}")
+        resp = self._request("GET", f"/agents/{run_id}/results")
         return resp.get("data", resp)
 
     def cancel_agent_run(self, run_id: str) -> None:
@@ -629,10 +632,11 @@ class ExtensionsClient:
             "incidentType": incident_type,
             "severity": severity,
             "description": description,
+            "sessionId": session_id,
         }
         if evidence:
             body["evidence"] = evidence
-        resp = self._request("POST", f"/sessions/{session_id}/security-report", body)
+        resp = self._request("POST", "/security/report", body)
         return resp.get("data", resp)
 
     # =========================================================================
@@ -648,8 +652,10 @@ class ExtensionsClient:
         Returns:
             ExtensionSession with current session details.
         """
-        resp = self._request("GET", f"/sessions/{session_id}")
-        return ExtensionSession.from_dict(resp.get("data", resp))
+        for session in self.list_sessions():
+            if session.get("id") == session_id:
+                return ExtensionSession.from_dict({**session, "sessionId": session_id})
+        raise ExtensionsApiError(f"Session not found: {session_id}", 404)
 
     # =========================================================================
     # REMOTE BROWSER COMMANDS
@@ -676,12 +682,7 @@ class ExtensionsClient:
         Example:
             client.send_command(session_id, "navigate", {"url": "https://example.com"})
         """
-        resp = self._request(
-            "POST",
-            f"/sessions/{session_id}/command",
-            {"action": action, "params": params or {}},
-        )
-        return resp.get("data", resp)
+        raise ExtensionsApiError(_NO_REMOTE_COMMANDS, 501)
 
     def send_command_and_wait(
         self,
@@ -704,23 +705,7 @@ class ExtensionsClient:
         Raises:
             ExtensionsApiError: If the command fails or times out.
         """
-        cmd = self.send_command(session_id, action, params)
-        result = cmd.get("result")
-        if result is not None:
-            return result
-
-        command_id = cmd.get("commandId", "")
-        start = time.monotonic()
-        while time.monotonic() - start < timeout:
-            time.sleep(1.0)
-            poll = self._request("GET", f"/sessions/{session_id}/command/{command_id}")
-            pd = poll.get("data", poll)
-            if pd.get("status") == "completed":
-                return pd.get("result")
-            if pd.get("status") == "failed":
-                raise ExtensionsApiError(f"Command '{action}' failed", 0, pd)
-
-        raise ExtensionsApiError(f"Command '{action}' timed out after {timeout}s", 0)
+        raise ExtensionsApiError(_NO_REMOTE_COMMANDS, 501)
 
     def navigate(
         self,
@@ -1001,8 +986,7 @@ class ExtensionsClient:
         Returns:
             dict with keys: sessionId, totalEvents, byType, firstEventAt, lastEventAt
         """
-        resp = self._request("GET", f"/sessions/{session_id}/activity-summary")
-        return resp.get("data", resp)
+        raise ExtensionsApiError("The API has no activity summary; use query_activity(session_id=...)", 501)
 
     # =========================================================================
     # AGENT RUN HISTORY
@@ -1026,13 +1010,7 @@ class ExtensionsClient:
         Returns:
             dict with keys: runs (list[AgentRunStatus-like dicts]), total (int)
         """
-        params: dict[str, str] = {"limit": str(limit), "offset": str(offset)}
-        if status:
-            params["status"] = status
-        if session_id:
-            params["sessionId"] = session_id
-        resp = self._request("GET", "/agents/runs", params=params)
-        return resp.get("data", resp)
+        raise ExtensionsApiError("The API has no run list; keep run ids and use get_agent_run_status", 501)
 
     # =========================================================================
     # CLI ↔ EXTENSION BRIDGE

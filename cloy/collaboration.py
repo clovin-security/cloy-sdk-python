@@ -209,7 +209,7 @@ class CollaborationClient:
         """
         return self._request(
             "GET",
-            f"/connectors/{connector_id}/history",
+            f"/connectors/{connector_id}/audit-history",
             params={"limit": str(limit)},
         )
 

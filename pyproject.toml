@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cloy-sdk"
-version = "2.0.1"
+version = "1.0.0"
 description = "Clovin Security SDK — Python client for pipeline scans, extension sessions, VPN access, and traffic proxy"
 readme = "README.md"
 license = { text = "MIT" }
@@ -62,5 +62,6 @@ strict = true
 asyncio_mode = "auto"
 # Unit suites moved to the CLOY test hub; keep package-local `tests/` for
 # package-only extras when present.
-testpaths = ["../../cloy-backend-tests/tests/sdk", "tests"]
+testpaths = ["tests"]
 pythonpath = ["."]
+markers = ["unit: fast unit test with no network"]

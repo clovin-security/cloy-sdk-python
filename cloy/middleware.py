@@ -37,6 +37,7 @@ logger = logging.getLogger(__name__)
 
 POLL_MS = 15_000
 MAX_POLLS = 40
+WEBHOOK_MAX_AGE_SECONDS = 900
 
 T = TypeVar("T")
 
@@ -156,20 +157,33 @@ def _cors_origin(allowed: str | None, origin: str | None) -> str | None:
     return origin if origin in origins else None
 
 
+def cloy_signature_headers(headers: Mapping[str, str]) -> tuple[str | None, str | None]:
+    """Pick ``(signature, timestamp)`` from request headers; timestamp is None for a run callback."""
+    callback = headers.get("X-Cloy-Signature") or headers.get("x-cloy-signature")
+    if callback:
+        return callback, None
+    registered = headers.get("X-Webhook-Signature") or headers.get("x-webhook-signature")
+    return registered, headers.get("X-Webhook-Timestamp") or headers.get("x-webhook-timestamp") or ""
+
+
 def verify_cloy_webhook_signature(
     raw_body: bytes,
     signature: str | None,
     *,
     secret: str | None = None,
+    timestamp: str | None = None,
 ) -> tuple[bool, str | None]:
-    """Verify ``X-Cloy-Signature`` HMAC-SHA256 hex digest (fail-closed).
+    """Verify a Cloy HMAC-SHA256 signature, ``sha256=<hex>`` or bare hex (fail-closed).
+
+    A run callback signs the body (``X-Cloy-Signature``). A registered webhook signs ``<timestamp>.<body>``
+    (``X-Webhook-Signature`` with ``X-Webhook-Timestamp``); pass ``timestamp`` for that form.
 
     Returns ``(ok, error_message)``. Missing secret or signature always fails
     closed — never skip verification based on environment.
 
     Args:
         raw_body: Raw request body bytes.
-        signature: Value of the ``X-Cloy-Signature`` header.
+        signature: Value of the signature header.
         secret: HMAC secret. Defaults to ``CLOY_WEBHOOK_SECRET`` env var.
 
     Returns:
@@ -180,10 +194,15 @@ def verify_cloy_webhook_signature(
         logger.error("[cloy-webhook] CLOY_WEBHOOK_SECRET not configured — rejecting request")
         return False, "Webhook endpoint unavailable — CLOY_WEBHOOK_SECRET not configured"
 
-    sig = (signature or "").strip()
+    sig = (signature or "").strip().removeprefix("sha256=")
     if not sig:
         return False, "Missing X-Cloy-Signature header"
-    expected = hmac.new(secret.encode(), raw_body, hashlib.sha256).hexdigest()
+    content = raw_body
+    if timestamp is not None:
+        if not timestamp.isdigit() or abs(time.time() - int(timestamp)) > WEBHOOK_MAX_AGE_SECONDS:
+            return False, "Webhook timestamp is missing or too old"
+        content = f"{timestamp}.".encode() + raw_body
+    expected = hmac.new(secret.encode(), content, hashlib.sha256).hexdigest()
     try:
         if not hmac.compare_digest(sig, expected):
             return False, "Invalid webhook signature"
@@ -387,10 +406,8 @@ def flask_validate_cloy_webhook():
         from flask import request, jsonify, make_response
 
         raw = request.get_data(cache=True)
-        ok, err = verify_cloy_webhook_signature(
-            raw,
-            request.headers.get("X-Cloy-Signature") or request.headers.get("x-cloy-signature"),
-        )
+        signature, timestamp = cloy_signature_headers(request.headers)
+        ok, err = verify_cloy_webhook_signature(raw, signature, timestamp=timestamp)
         if not ok:
             status = 503 if err and "not configured" in err else 401
             return make_response(jsonify({"error": err or "Invalid webhook signature"}), status)
@@ -549,10 +566,8 @@ async def fastapi_validate_cloy_webhook(request) -> None:
     from fastapi import HTTPException
 
     raw = await request.body()
-    ok, err = verify_cloy_webhook_signature(
-        raw,
-        request.headers.get("X-Cloy-Signature") or request.headers.get("x-cloy-signature"),
-    )
+    signature, timestamp = cloy_signature_headers(request.headers)
+    ok, err = verify_cloy_webhook_signature(raw, signature, timestamp=timestamp)
     if not ok:
         status = 503 if err and "not configured" in err else 401
         raise HTTPException(status_code=status, detail=err or "Invalid webhook signature")

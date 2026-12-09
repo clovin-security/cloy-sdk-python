@@ -26,7 +26,7 @@ from cloy import CloyClient
 from cloy.exceptions import CloyApiError
 from cloy.webhooks import WebhooksApiError, WebhooksClient
 
-DEFAULT_BASE = os.environ.get("CLOY_BASE_URL", "http://localhost:8001")
+DEFAULT_BASE = os.environ.get("CLOY_BASE_URL", "https://api.clovinsec.com")
 
 
 @dataclass

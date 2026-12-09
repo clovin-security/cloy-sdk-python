@@ -94,7 +94,7 @@ from .middleware import (
 from .collaboration import CollaborationClient, CollaborationApiError
 from .siem import SiemClient, SiemApiError
 from .llm_providers import LlmProvidersClient, LlmProvidersApiError
-from .enterprise_infra import EnterpriseInfraClient, EnterpriseInfraApiError
+from .enterprise_infra import EnterpriseInfraClient, EnterpriseInfraApiError, CONNECTOR_CATEGORIES
 from .rasp import RaspSensorClient, RaspRegisterRequest, build_dlp_rasp_event, RaspApiError
 from .identity import IdentityAdminClient
 from .entitlements import (
@@ -198,6 +198,7 @@ __all__ = [
     "SiemClient",
     "LlmProvidersClient",
     "EnterpriseInfraClient",
+    "CONNECTOR_CATEGORIES",
     "RaspSensorClient",
     "IdentityAdminClient",
     "RaspRegisterRequest",

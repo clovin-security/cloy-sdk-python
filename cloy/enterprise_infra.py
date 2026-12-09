@@ -8,11 +8,11 @@ etc.) for automated security scanning and compliance assessments.
 Usage:
     from cloy import EnterpriseInfraClient, EnterpriseInfraApiError
     client = EnterpriseInfraClient(bearer_token="eyJ...")
-    client.save_connector("aws", {"accessKeyId": "...", "secretAccessKey": "..."})
-    result = client.trigger_scan("aws")
+    client.save_connector("siem", "splunk", {"host": "...", "token": "..."})
+    result = client.test_connector("siem", "splunk")
 
 Note:
-    Base URL: /api/v1/integrations/enterprise-infra
+    Base URL: /api/v1/integrations/{category}  (one route set per connector category, see CONNECTOR_CATEGORIES)
     Auth:     Authorization: Bearer <token>
 """
 
@@ -24,6 +24,35 @@ from typing import Any, Optional
 from .auth import build_auth_headers
 from .constants import DEFAULT_BASE_URL, DEFAULT_TIMEOUT, USER_AGENT
 from .http_utils import parse_response_json
+
+
+CONNECTOR_CATEGORIES: tuple[str, ...] = (
+    "app-security",
+    "backup-storage",
+    "cicd",
+    "collaboration",
+    "config-mgmt",
+    "container-registry",
+    "container-security",
+    "dlp",
+    "email-security",
+    "endpoint-security",
+    "firewall-waf",
+    "iam",
+    "mdm",
+    "sase",
+    "secret-management",
+    "servers",
+    "servers-databases-compliance",
+    "siem",
+    "soar",
+    "soar-cnapp-vm",
+    "threat-intel",
+    "ticketing",
+    "virtualization",
+    "vpn",
+    "vulnerability-management",
+)
 
 
 class EnterpriseInfraApiError(Exception):
@@ -55,8 +84,8 @@ class EnterpriseInfraClient:
 
     Usage:
         client = EnterpriseInfraClient(bearer_token="ey...")
-        client.save_connector("aws", {"accessKeyId": "...", "secretAccessKey": "..."})
-        result = client.trigger_scan("aws")
+        client.save_connector("siem", "splunk", {"host": "...", "token": "..."})
+        result = client.test_connector("siem", "splunk")
     """
 
     def __init__(
@@ -97,7 +126,7 @@ class EnterpriseInfraClient:
         body: Optional[Any] = None,
         params: Optional[dict[str, str]] = None,
     ) -> Any:
-        url = f"{self._base}/api/v1/integrations/enterprise-infra{path}"
+        url = f"{self._base}/api/v1/integrations{path}"
         headers = {
             **build_auth_headers(bearer_token=self._token),
             "Content-Type": "application/json",
@@ -118,126 +147,41 @@ class EnterpriseInfraClient:
     # =========================================================================
 
     def list_categories(self) -> dict[str, Any]:
-        """List all infrastructure integration categories.
+        """Connector categories; each has its own routes under ``/api/v1/integrations/{category}``."""
+        return {"categories": list(CONNECTOR_CATEGORIES)}
 
-        Returns:
-            dict with key: categories (list[str])
-        """
-        return self._request("GET", "/categories")
+    def list_connectors(self, category: str) -> dict[str, Any]:
+        """Connectors of one category."""
+        return self._request("GET", f"/{category}/connectors")
 
-    def list_connectors(self, category: Optional[str] = None) -> dict[str, Any]:
-        """List all available infrastructure connectors.
-
-        Args:
-            category: Filter connectors by category.
-
-        Returns:
-            dict with keys: connectors (list), total (int)
-        """
-        params: dict[str, str] = {}
-        if category:
-            params["category"] = category
-        return self._request("GET", "/connectors", params=params)
-
-    def get_connector(self, connector_id: str) -> dict[str, Any]:
-        """Get details and configuration schema for a specific connector.
-
-        Args:
-            connector_id: ID of the connector to retrieve.
-
-        Returns:
-            dict with connector details and configuration schema.
-        """
-        return self._request("GET", f"/connectors/{connector_id}")
+    def get_connector(self, category: str, connector_id: str) -> dict[str, Any]:
+        """One connector with its connection state."""
+        return self._request("GET", f"/{category}/connectors/{connector_id}")
 
     # =========================================================================
-    # CONFIGURATION
+    # CONNECTOR MANAGEMENT
     # =========================================================================
 
-    def save_connector(
-        self,
-        connector_id: str,
-        credentials: dict[str, Any],
-    ) -> dict[str, Any]:
-        """Save or update credentials for an infrastructure connector.
+    def save_connector(self, category: str, connector_id: str, credentials: dict[str, Any]) -> dict[str, Any]:
+        """Store credentials for a connector."""
+        return self._request("POST", f"/{category}/connectors/{connector_id}", {"credentials": credentials})
 
-        Credentials are encrypted per tenant.
+    def remove_connector(self, category: str, connector_id: str) -> None:
+        """Disconnect a connector."""
+        self._request("DELETE", f"/{category}/connectors/{connector_id}")
 
-        Args:
-            connector_id: ID of the connector to configure.
-            credentials: Connector-specific credentials and settings.
+    def test_connector(self, category: str, connector_id: str) -> dict[str, Any]:
+        """Check that the stored credentials work."""
+        return self._request("POST", f"/{category}/connectors/{connector_id}/test")
 
-        Returns:
-            dict with connector status.
-        """
-        return self._request("POST", f"/connectors/{connector_id}", {"credentials": credentials})
+    def trigger_scan(self, category: str, connector_id: str, options: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        """Start a connector scan. Only categories with a scan route accept it (today: ``collaboration``)."""
+        return self._request("POST", f"/{category}/connectors/{connector_id}/scan", options or {})
 
-    def remove_connector(self, connector_id: str) -> None:
-        """Remove stored credentials for a connector.
+    def get_scan_history(self, category: str, connector_id: str, limit: int = 20) -> dict[str, Any]:
+        """Audit history of a connector's scans (today: ``collaboration``)."""
+        return self._request("GET", f"/{category}/connectors/{connector_id}/audit-history", params={"limit": str(limit)})
 
-        Args:
-            connector_id: ID of the connector to remove.
-        """
-        self._request("DELETE", f"/connectors/{connector_id}")
-
-    # =========================================================================
-    # TESTING + SCANNING
-    # =========================================================================
-
-    def test_connector(self, connector_id: str) -> dict[str, Any]:
-        """Test connectivity and authentication for a configured connector.
-
-        Args:
-            connector_id: ID of the connector to test.
-
-        Returns:
-            dict with keys: success (bool), latencyMs, permissions, error
-        """
-        return self._request("POST", f"/connectors/{connector_id}/test")
-
-    def trigger_scan(
-        self,
-        connector_id: str,
-        options: Optional[dict[str, Any]] = None,
-    ) -> dict[str, Any]:
-        """Trigger a security scan for the connected infrastructure.
-
-        Returns immediately with a scan ID. Poll get_scan_history() for results.
-
-        Args:
-            connector_id: ID of the connector to scan through.
-            options: Optional scan configuration options.
-
-        Returns:
-            dict with keys: scanId, connectorId, status, startedAt
-        """
-        return self._request("POST", f"/connectors/{connector_id}/scan", options or {})
-
-    def get_scan_history(
-        self,
-        connector_id: str,
-        limit: int = 20,
-    ) -> dict[str, Any]:
-        """Get scan history for a connector.
-
-        Args:
-            connector_id: ID of the connector.
-            limit: Maximum number of scan records to return.
-
-        Returns:
-            dict with keys: scans (list), total (int)
-        """
-        return self._request(
-            "GET",
-            f"/connectors/{connector_id}/history",
-            params={"limit": str(limit)},
-        )
-
-    def get_health(self) -> dict[str, Any]:
-        """Get aggregate health status for all configured connectors.
-
-        Returns:
-            dict with keys: healthy (int), degraded (int), offline (int),
-            connectors (list)
-        """
-        return self._request("GET", "/health")
+    def get_health(self, category: str) -> dict[str, Any]:
+        """Health of the configured connectors in one category."""
+        return self._request("GET", f"/{category}/health")

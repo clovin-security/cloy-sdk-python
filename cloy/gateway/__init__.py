@@ -9,7 +9,7 @@ Usage:
     from cloy.gateway import ClientGateway
 
     gw = ClientGateway()
-    await gw.register(platform="python-sdk", version="2.0.1", device_fingerprint="...")
+    await gw.register(platform="python-sdk", version="1.0.0", device_fingerprint="...")
     policy = await gw.getPolicy()
 
 Note:
