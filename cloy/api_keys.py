@@ -20,13 +20,13 @@ from __future__ import annotations
 import time
 
 import httpx
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, cast
 
 from .auth import build_auth_headers
 from .constants import (
     DEFAULT_BASE_URL,
     DEFAULT_TIMEOUT,
-    USER_AGENT,
+    SDK_HEADERS,
 )
 from .exceptions import CloyApiError
 from .http_utils import (
@@ -76,7 +76,7 @@ class ApiKeysClient:
         auth_headers = build_auth_headers(api_key=api_key, bearer_token=bearer_token)
         self._http = httpx.Client(
             base_url=self._base,
-            headers={**auth_headers, "User-Agent": USER_AGENT},
+            headers={**auth_headers, **SDK_HEADERS},
             timeout=self._timeout,
         )
 
@@ -135,7 +135,7 @@ class ApiKeysClient:
             dict with key metadata list.
         """
         params = {"includeRevoked": "true" if include_revoked else "false"}
-        return self._request("GET", "", params=params)
+        return cast(dict[str, Any], self._request("GET", "", params=params))
 
     def get_key(self, key_id: str) -> dict[str, Any]:
         """Get a single API key by ID.
@@ -146,7 +146,7 @@ class ApiKeysClient:
         Returns:
             Key metadata dict.
         """
-        return self._request("GET", f"/{key_id}")
+        return cast(dict[str, Any], self._request("GET", f"/{key_id}"))
 
     def create_key(self, body: dict[str, Any]) -> dict[str, Any]:
         """Create a new API key.
@@ -157,7 +157,7 @@ class ApiKeysClient:
         Returns:
             dict including the full key (shown once).
         """
-        return self._request("POST", "", body)
+        return cast(dict[str, Any], self._request("POST", "", body))
 
     def update_key(self, key_id: str, body: dict[str, Any]) -> dict[str, Any]:
         """Update an API key's name, permissions, or limits.
@@ -169,7 +169,7 @@ class ApiKeysClient:
         Returns:
             Updated key metadata.
         """
-        return self._request("PATCH", f"/{key_id}", body)
+        return cast(dict[str, Any], self._request("PATCH", f"/{key_id}", body))
 
     def revoke_key(self, key_id: str) -> dict[str, Any]:
         """Revoke an API key permanently.
@@ -180,7 +180,7 @@ class ApiKeysClient:
         Returns:
             Revocation result dict.
         """
-        return self._request("DELETE", f"/{key_id}")
+        return cast(dict[str, Any], self._request("DELETE", f"/{key_id}"))
 
     def rotate_key(self, key_id: str) -> dict[str, Any]:
         """Rotate an API key (revoke old, create replacement).
@@ -191,7 +191,7 @@ class ApiKeysClient:
         Returns:
             dict with the new key secret (shown once).
         """
-        return self._request("POST", f"/{key_id}/rotate")
+        return cast(dict[str, Any], self._request("POST", f"/{key_id}/rotate"))
 
     def validate_key(self, api_key: str) -> dict[str, Any]:
         """Validate an API key string.
@@ -202,4 +202,4 @@ class ApiKeysClient:
         Returns:
             Validation result dict.
         """
-        return self._request("POST", "/validate", params={"apiKey": api_key})
+        return cast(dict[str, Any], self._request("POST", "/validate", params={"apiKey": api_key}))

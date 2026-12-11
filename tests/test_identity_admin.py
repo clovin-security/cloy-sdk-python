@@ -52,7 +52,7 @@ def test_revoke_lease_uses_post_and_no_tenant_override():
         )
 
     client = IdentityAdminClient(
-        api_key="test-api-key",
+        api_key="cloy_test_apikey0123456789",
         base_url="https://api.example.test",
         transport=httpx.MockTransport(handler),
     )
@@ -160,7 +160,7 @@ def test_compute_fingerprint_sends_fingerprint_data():
         )
 
     client = IdentityAdminClient(
-        api_key="test-api-key",
+        api_key="cloy_test_apikey0123456789",
         base_url="https://api.example.test",
         transport=httpx.MockTransport(handler),
     )
@@ -168,7 +168,7 @@ def test_compute_fingerprint_sends_fingerprint_data():
 
     assert result["fingerprint_hash"] == "computed-hash"
     assert seen[0].url.path == "/api/v1/identity/zerotrust/fingerprints/compute"
-    assert seen[0].headers["x-cloy-api-key"] == "test-api-key"
+    assert seen[0].headers["x-cloy-api-key"] == "cloy_test_apikey0123456789"
     assert seen[0].read() == b'{"fingerprint_data":{"user_agent":"UA","canvas":"x"}}'
 
 

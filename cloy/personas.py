@@ -31,7 +31,7 @@ from .auth import build_auth_headers
 from .constants import (
     DEFAULT_BASE_URL,
     DEFAULT_TIMEOUT,
-    USER_AGENT,
+    SDK_HEADERS,
 )
 from .exceptions import CloyApiError
 from .http_utils import (
@@ -128,7 +128,7 @@ class PersonasClient:
         auth_headers = build_auth_headers(api_key=api_key, bearer_token=bearer_token)
         self._http = httpx.Client(
             base_url=self._base,
-            headers={**auth_headers, "User-Agent": USER_AGENT},
+            headers={**auth_headers, **SDK_HEADERS},
             timeout=self._timeout,
         )
 
@@ -241,7 +241,7 @@ class AsyncPersonasClient:
         auth_headers = build_auth_headers(api_key=api_key, bearer_token=bearer_token)
         self._http = httpx.AsyncClient(
             base_url=self._base,
-            headers={**auth_headers, "User-Agent": USER_AGENT},
+            headers={**auth_headers, **SDK_HEADERS},
             timeout=self._timeout,
         )
 

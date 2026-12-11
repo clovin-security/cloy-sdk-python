@@ -30,7 +30,7 @@ from typing import Any, Mapping, Optional
 import httpx
 
 from .auth import build_auth_headers
-from .constants import DEFAULT_BASE_URL, DEFAULT_TIMEOUT, USER_AGENT
+from .constants import DEFAULT_BASE_URL, DEFAULT_TIMEOUT, SDK_HEADERS
 from .entitlements import format_entitlement_http_error
 from .exceptions import CloyApiError
 
@@ -50,7 +50,7 @@ class RaspRegisterRequest:
     """Registration payload for POST /agents/register.
 
     ``tenant_id`` is accepted for API compat but never sent — tenant is
-    JWT-scoped only (MUST §12).
+    JWT-scoped only.
     """
 
     agent_id: str
@@ -166,7 +166,7 @@ class RaspSensorClient:
         self._agent_token = token.strip()
 
     def _headers(self) -> dict[str, str]:
-        headers = {"Content-Type": "application/json", "User-Agent": USER_AGENT}
+        headers = {"Content-Type": "application/json", **SDK_HEADERS}
         if self._agent_token:
             headers["Authorization"] = f"Bearer {self._agent_token}"
         else:
@@ -215,7 +215,7 @@ class RaspSensorClient:
         return data if isinstance(data, dict) else {}
 
     def register(self, req: RaspRegisterRequest) -> dict[str, Any]:
-        """POST /agents/register — never forwards client tenant_id (MUST §12)."""
+        """POST /agents/register — never forwards client tenant_id."""
         body: dict[str, Any] = {
             "agent_id": req.agent_id,
             "application": req.application,
@@ -247,7 +247,7 @@ class RaspSensorClient:
         )
 
     def list_policies(self) -> dict[str, Any]:
-        """GET /policies — tenant from JWT only (MUST §12); no client override."""
+        """GET /policies — tenant from JWT only; no client override."""
         return self._request("GET", "/policies", params={"enabled": "true"})
 
     def evaluate_tool_call(

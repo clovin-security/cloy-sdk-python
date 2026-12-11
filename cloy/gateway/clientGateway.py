@@ -47,11 +47,11 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Tuple, Union, cast
 
 import httpx
 
-from ..constants import DEFAULT_BASE_URL, DEFAULT_TIMEOUT
+from ..constants import DEFAULT_BASE_URL, DEFAULT_TIMEOUT, SDK_HEADERS
 from ..dpop import DpopKey, create_dpop_proof
 from ..entitlements import (
     format_entitlement_http_error,
@@ -197,7 +197,7 @@ def _scan_dlp_text(text: str) -> Tuple[List[Dict[str, Any]], str, int]:
     # spans — collapse those. Genuinely overlapping hits from different
     # patterns (JWT inside a Bearer header) both stay in the report; only
     # the replacement step merges spans so offsets cannot corrupt.
-    seen: set = set()
+    seen: set[tuple[int, int, str]] = set()
     deduped: List[Tuple[int, int, Dict[str, Any]]] = []
     for start, end, meta in rawSpans:
         key = (start, end, str(meta["subtype"]))
@@ -368,6 +368,8 @@ class _GatewayEventSpool:
                     raise
                 self._conn = conn
                 break
+        if self._conn is None:
+            raise sqlite3.DatabaseError("event spool could not be opened")
         return self._conn
 
     def append(self, event: Dict[str, Any]) -> int:
@@ -418,7 +420,7 @@ class _GatewayEventSpool:
                 )
             return rowid
 
-    def readBatch(self, limit: int, excludeIds: Optional[set] = None) -> List[Tuple[int, Dict[str, Any]]]:
+    def readBatch(self, limit: int, excludeIds: Optional[set[int]] = None) -> List[Tuple[int, Dict[str, Any]]]:
         """Return the oldest rows as (rowid, event) pairs, skipping *excludeIds*."""
         with self._lock:
             conn = self._connect()
@@ -482,9 +484,10 @@ def enrich_client_event(
 ) -> Dict[str, Any]:
     """Enrich a client DLP event for backend RASP forward (event_id/verdict/data_classes).
 
-    Tenant is auth-scoped (MUST §12) — strip any client tenant override.
+    Tenant is auth-scoped — strip any client tenant override.
     """
-    findings = event.get("evidence") if isinstance(event.get("evidence"), list) else []
+    raw_evidence = event.get("evidence")
+    findings: List[Any] = raw_evidence if isinstance(raw_evidence, list) else []
     safe_findings: List[Dict[str, Any]] = []
     for finding in findings:
         if not isinstance(finding, dict):
@@ -599,7 +602,7 @@ class ClientGateway:
 
     def _authHeaders(self) -> Dict[str, str]:
         """JWT Bearer for /api/v1/gateway/client/* (getCurrentUser)."""
-        headers: Dict[str, str] = {"Content-Type": "application/json"}
+        headers: Dict[str, str] = {"Content-Type": "application/json", **SDK_HEADERS}
         if self._token:
             headers["Authorization"] = f"Bearer {self._token}"
         return headers
@@ -622,7 +625,7 @@ class ClientGateway:
 
     def _gatewayKeyHeaders(self) -> Dict[str, str]:
         """Cloy-Gateway-Key for /gateway/proxy (env proxy key, not client_token)."""
-        headers: Dict[str, str] = {"Content-Type": "application/json"}
+        headers: Dict[str, str] = {"Content-Type": "application/json", **SDK_HEADERS}
         key = self._proxyKey or self._token
         if key:
             headers["Cloy-Gateway-Key"] = key
@@ -961,7 +964,7 @@ class ClientGateway:
                 self._policyCache = data
                 self._policyCachedAt = time.monotonic()
             self._applyEntitled(data)
-            return data
+            return cast(dict[str, Any], data)
         except GatewayApiError:
             raise
         except httpx.HTTPError as exc:
@@ -1063,7 +1066,7 @@ class ClientGateway:
             self._policyCache = data
             self._policyCachedAt = time.monotonic()
             self._applyEntitled(data)
-            return data
+            return cast(dict[str, Any], data)
         except GatewayApiError as exc:
             if self._policyCache is not None and exc.status_code not in (401, 403):
                 logger.warning(
@@ -1112,7 +1115,7 @@ class ClientGateway:
             self._raiseHttpError(resp, "Event upload")
             data = resp.json()
             self._applyEntitled(data)
-            return data
+            return cast(dict[str, Any], data)
         except GatewayApiError:
             raise
         except httpx.HTTPError as exc:
@@ -1173,7 +1176,7 @@ class ClientGateway:
                 headers=self._clientSessionHeaders("POST", requestUrl),
             )
             self._raiseHttpError(resp, "Heartbeat")
-            return resp.json()
+            return cast(dict[str, Any], resp.json())
         except GatewayApiError:
             raise
         except httpx.HTTPError as exc:

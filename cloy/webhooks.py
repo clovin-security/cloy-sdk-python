@@ -21,12 +21,12 @@ Note:
 from __future__ import annotations
 
 import time
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, cast
 
 import httpx
 
 from .auth import assert_rest_credential, build_auth_headers
-from .constants import DEFAULT_BASE_URL, DEFAULT_TIMEOUT, USER_AGENT
+from .constants import DEFAULT_BASE_URL, DEFAULT_TIMEOUT, SDK_HEADERS
 from .http_utils import (
     build_request_headers,
     parse_response_json,
@@ -110,7 +110,7 @@ class WebhooksClient:
             base_url=self._base,
             headers={
                 **auth_headers,
-                "User-Agent": USER_AGENT,
+                **SDK_HEADERS,
             },
             timeout=self._timeout,
         )
@@ -187,7 +187,7 @@ class WebhooksClient:
         Returns:
             dict with keys: webhooks (list), total (int)
         """
-        return self._request("GET", "")
+        return cast(dict[str, Any], self._request("GET", ""))
 
     def create_webhook(
         self,
@@ -223,7 +223,7 @@ class WebhooksClient:
         }
         if secret:
             body["secret"] = secret
-        return self._request("POST", "", body)
+        return cast(dict[str, Any], self._request("POST", "", body))
 
     def delete_webhook(self, webhook_id: str) -> None:
         """Delete a webhook by ID.
@@ -254,7 +254,7 @@ class WebhooksClient:
             params["webhookId"] = webhook_id
         if status:
             params["status"] = status
-        return self._request("GET", "/events", params=params)
+        return cast(dict[str, Any], self._request("GET", "/events", params=params))
 
     def test_webhook(self, webhook_id: str) -> dict[str, Any]:
         """Send a test ping to a webhook endpoint.
@@ -265,4 +265,4 @@ class WebhooksClient:
         Returns:
             dict with keys: success (bool), statusCode, latencyMs, error
         """
-        return self._request("POST", f"/test/{webhook_id}")
+        return cast(dict[str, Any], self._request("POST", f"/test/{webhook_id}"))

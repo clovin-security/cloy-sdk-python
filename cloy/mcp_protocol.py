@@ -23,14 +23,14 @@ import os
 import time
 
 import httpx
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, cast
 
 from .auth import build_mcp_auth_headers
 from .constants import (
     DEFAULT_BASE_URL,
     DEFAULT_TIMEOUT,
     SDK_VERSION,
-    USER_AGENT,
+    SDK_HEADERS,
 )
 from .exceptions import CloyApiError
 from .http_utils import (
@@ -44,7 +44,7 @@ from .http_utils import (
 # ``MCP_SUPPORTED_PROTOCOL_VERSIONS``. A candidate is accepted only when the
 # server explicitly echoes it; the legacy 2024-11-05 pin stays last so old
 # peers can still be negotiated with, never assumed silently.
-MCP_SUPPORTED_PROTOCOL_VERSIONS: tuple = (
+MCP_SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = (
     "2025-11-25",
     "2025-06-18",
     "2025-03-26",
@@ -115,7 +115,7 @@ class McpProtocolClient:
             base_url=self._base,
             headers={
                 **build_mcp_auth_headers(self._token),
-                "User-Agent": USER_AGENT,
+                **SDK_HEADERS,
             },
             timeout=self._timeout,
         )
@@ -173,7 +173,7 @@ class McpProtocolClient:
         Returns:
             dict with server info including protocol version and capabilities.
         """
-        return self._request("GET", "/info")
+        return cast(dict[str, Any], self._request("GET", "/info"))
 
     def initialize(
         self,
@@ -217,7 +217,7 @@ class McpProtocolClient:
                 result.get("protocolVersion") if isinstance(result, dict) else None
             )
             if replied == version:
-                return result
+                return cast(dict[str, Any], result)
             last_error = CloyApiError(
                 f"MCP server replied protocolVersion {replied!r} "
                 f"for requested {version!r}",
@@ -234,7 +234,7 @@ class McpProtocolClient:
         Returns:
             dict with list of tool definitions.
         """
-        return self.rpc("tools/list", {})
+        return cast(dict[str, Any], self.rpc("tools/list", {}))
 
     def call_tool(self, name: str, arguments: Optional[dict[str, Any]] = None) -> Any:
         """Call a tool on the MCP server.
@@ -257,7 +257,7 @@ class McpProtocolClient:
         Example:
             >>> resources = client.list_resources()["resources"]
         """
-        return self.rpc("resources/list", {})
+        return cast(dict[str, Any], self.rpc("resources/list", {}))
 
     def read_resource(self, uri: str, params: Optional[dict[str, Any]] = None) -> Any:
         """Read a single MCP resource by URI.

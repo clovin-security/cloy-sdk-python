@@ -23,13 +23,13 @@ from __future__ import annotations
 import time
 
 import httpx
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, cast
 
 from .auth import assert_rest_credential, build_auth_headers
 from .constants import (
     DEFAULT_BASE_URL,
     DEFAULT_TIMEOUT,
-    USER_AGENT,
+    SDK_HEADERS,
 )
 from .http_utils import (
     build_request_headers,
@@ -115,7 +115,7 @@ class McpClient:
             headers={
                 **auth_headers,
                 "Content-Type": "application/json",
-                "User-Agent": USER_AGENT,
+                **SDK_HEADERS,
             },
             timeout=self._timeout,
         )
@@ -199,7 +199,7 @@ class McpClient:
             params["category"] = category
         if search:
             params["search"] = search
-        return self._request("GET", "/catalog", params=params)
+        return cast(dict[str, Any], self._request("GET", "/catalog", params=params))
 
     def list_categories(self) -> dict[str, Any]:
         """List all MCP server categories.
@@ -207,7 +207,7 @@ class McpClient:
         Returns:
             dict with key: categories (list[str])
         """
-        return self._request("GET", "/categories")
+        return cast(dict[str, Any], self._request("GET", "/categories"))
 
     # =========================================================================
     # CONNECTIONS
@@ -219,7 +219,7 @@ class McpClient:
         Returns:
             dict with keys: connections (list), total (int)
         """
-        return self._request("GET", "")
+        return cast(dict[str, Any], self._request("GET", ""))
 
     def connect(
         self,
@@ -242,7 +242,7 @@ class McpClient:
         body: dict[str, Any] = {"serverId": server_id, "config": config}
         if name:
             body["name"] = name
-        return self._request("POST", "", body)
+        return cast(dict[str, Any], self._request("POST", "", body))
 
     def disconnect(self, connection_id: str) -> None:
         """Disconnect and remove an MCP server connection.
@@ -261,4 +261,4 @@ class McpClient:
         Returns:
             dict with keys: success (bool), latencyMs, capabilities, error
         """
-        return self._request("POST", f"/{connection_id}/test")
+        return cast(dict[str, Any], self._request("POST", f"/{connection_id}/test"))

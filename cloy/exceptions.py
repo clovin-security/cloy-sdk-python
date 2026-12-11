@@ -22,6 +22,8 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
+from .redaction import redact_secrets
+
 
 def _extract_error_code(response: Any) -> Optional[str]:
     """Extract a backend error code from an API response body."""
@@ -55,6 +57,7 @@ class CloyApiError(Exception):
         response: Any = None,
         code: Optional[str] = None,
     ) -> None:
+        message = redact_secrets(message)
         super().__init__(message)
         self.message = message
         self.status_code = status_code
@@ -113,6 +116,7 @@ class ExtensionsApiError(Exception):
     """
 
     def __init__(self, message: str, status_code: int = 0, response: Any = None) -> None:
+        message = redact_secrets(message)
         super().__init__(message)
         self.message = message
         self.status_code = status_code
@@ -135,6 +139,7 @@ class VpnApiError(Exception):
     """
 
     def __init__(self, message: str, status_code: int = 0, response: Any = None) -> None:
+        message = redact_secrets(message)
         super().__init__(message)
         self.message = message
         self.status_code = status_code
@@ -155,6 +160,7 @@ class ProxyError(Exception):
     """
 
     def __init__(self, message: str) -> None:
+        message = redact_secrets(message)
         super().__init__(message)
         self.message = message
 
@@ -167,3 +173,15 @@ class ProxyError(Exception):
 
 class CloyNotSupportedError(NotImplementedError):
     """The SDK method has no API-key route on the platform (the matching route exists only for signed-in dashboard sessions, or not at all)."""
+
+
+class CloyAuthError(ValueError):
+    """The supplied credential is missing, malformed or the wrong family.
+
+    Subclasses ``ValueError`` so existing handlers keep working. The message
+    never contains the credential value.
+    """
+
+
+class CloySdkWarning(UserWarning):
+    """Backend deprecation / sunset / upgrade signal (never raised, only warned)."""

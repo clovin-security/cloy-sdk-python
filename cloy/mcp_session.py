@@ -18,12 +18,12 @@ Note:
 from __future__ import annotations
 
 import time
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, cast
 
 import httpx
 
 from .auth import build_auth_headers
-from .constants import DEFAULT_BASE_URL, DEFAULT_TIMEOUT, USER_AGENT
+from .constants import DEFAULT_BASE_URL, DEFAULT_TIMEOUT, SDK_HEADERS
 from .exceptions import CloyApiError
 from .http_utils import (
     build_request_headers,
@@ -72,7 +72,7 @@ class McpSessionClient:
         auth_headers = build_auth_headers(api_key=api_key, bearer_token=bearer_token)
         self._http = httpx.Client(
             base_url=self._base,
-            headers={**auth_headers, "User-Agent": USER_AGENT},
+            headers={**auth_headers, **SDK_HEADERS},
             timeout=self._timeout,
         )
 
@@ -133,7 +133,7 @@ class McpSessionClient:
         Returns:
             Snapshot dict or empty payload when none exists.
         """
-        return self._request("GET", "/snapshot")
+        return cast(dict[str, Any], self._request("GET", "/snapshot"))
 
     def upsert_snapshot(self, body: dict[str, Any]) -> dict[str, Any]:
         """Upsert an MCP session snapshot.
@@ -144,4 +144,4 @@ class McpSessionClient:
         Returns:
             Upsert result dict.
         """
-        return self._request("POST", "/snapshot", body)
+        return cast(dict[str, Any], self._request("POST", "/snapshot", body))

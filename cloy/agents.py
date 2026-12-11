@@ -33,7 +33,7 @@ from .auth import build_auth_headers
 from .constants import (
     DEFAULT_BASE_URL,
     DEFAULT_TIMEOUT,
-    USER_AGENT,
+    SDK_HEADERS,
 )
 from .exceptions import CloyApiError
 from .http_utils import (
@@ -109,6 +109,7 @@ class AgentRunStatus:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "AgentRunStatus":
+        raw_meta = d.get("metadata")
         return cls(
             runId=str(d.get("runId") or d.get("id") or ""),
             status=str(d.get("status") or "unknown"),
@@ -121,7 +122,7 @@ class AgentRunStatus:
             iterations=d.get("iterations"),
             findingsCount=d.get("findingsCount"),
             createdAt=str(d.get("createdAt") or ""),
-            metadata=d.get("metadata") if isinstance(d.get("metadata"), dict) else {},
+            metadata=raw_meta if isinstance(raw_meta, dict) else {},
         )
 
 
@@ -218,7 +219,7 @@ class AgentsClient:
         auth_headers = build_auth_headers(api_key=api_key, bearer_token=bearer_token)
         self._http = httpx.Client(
             base_url=self._base,
-            headers={**auth_headers, "User-Agent": USER_AGENT},
+            headers={**auth_headers, **SDK_HEADERS},
             timeout=self._timeout,
         )
 
@@ -405,7 +406,7 @@ class AsyncAgentsClient:
         auth_headers = build_auth_headers(api_key=api_key, bearer_token=bearer_token)
         self._http = httpx.AsyncClient(
             base_url=self._base,
-            headers={**auth_headers, "User-Agent": USER_AGENT},
+            headers={**auth_headers, **SDK_HEADERS},
             timeout=self._timeout,
         )
 

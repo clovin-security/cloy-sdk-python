@@ -61,7 +61,7 @@ RING_BUFFER_MAX = 500
 RECONNECT_BASE_S = 1.0
 RECONNECT_MAX_S = 30.0
 RECONNECT_MAX_ATTEMPTS = 10
-SDK_VERSION = "1.0.0"
+SDK_VERSION = "2.0.2"
 
 STRIP_HEADERS = frozenset({
     "authorization", "cookie", "set-cookie", "x-api-key",
@@ -153,7 +153,7 @@ class ProxyClient:
         self._error_handlers: list[Callable[[Exception], None]] = []
         self._findings: list[dict[str, Any]] = []
 
-        self._stats = {
+        self._stats: dict[str, Any] = {
             "totalRequests": 0,
             "totalResponses": 0,
             "errors": 0,
@@ -610,7 +610,9 @@ class ProxyClient:
                 self._ws_ready = True
                 self._reconnect_attempts = 0
                 async for message in ws:
-                    self._handle_server_message(message)
+                    self._handle_server_message(
+                        message if isinstance(message, str) else message.decode("utf-8", "replace")
+                    )
 
         try:
             asyncio.run(_run())

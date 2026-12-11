@@ -26,7 +26,7 @@ import time
 
 import httpx
 from dataclasses import dataclass
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, cast
 
 from .auth import assert_rest_credential, build_auth_headers
 from .constants import (
@@ -34,7 +34,7 @@ from .constants import (
     DEFAULT_TIMEOUT,
     MAX_POLL_SECONDS,
     POLL_INTERVAL,
-    USER_AGENT,
+    SDK_HEADERS,
 )
 from .exceptions import ExtensionsApiError
 from .http_utils import (
@@ -188,7 +188,7 @@ class ExtensionsClient:
             base_url=self._base_url,
             headers={
                 **build_auth_headers(api_key=self._api_key, bearer_token=self._token),
-                "User-Agent": USER_AGENT,
+                **SDK_HEADERS,
             },
             timeout=self._timeout,
         )
@@ -293,7 +293,7 @@ class ExtensionsClient:
             extension_version: Extension version string.
             machine_id: Unique machine identifier.
             os_info: Optional operating system info.
-            environment_type: Optional environment type (e.g. "development").
+            environment_type: Optional environment type: local, remote-ssh, container, wsl, codespace, cloud-shell, devcontainer or unknown (the API also maps remote and cloud).
             capabilities: Optional list of capability names.
             metadata: Optional session metadata.
 
@@ -328,7 +328,7 @@ class ExtensionsClient:
             dict with new token and expiry details.
         """
         resp = self._request("POST", f"/sessions/{session_id}/refresh", {"currentToken": current_token})
-        return resp.get("data", resp)
+        return cast(dict[str, Any], resp.get("data", resp))
 
     def terminate_session(self, session_id: str) -> None:
         """Terminate a session explicitly.
@@ -358,7 +358,7 @@ class ExtensionsClient:
         if platform:
             params["platform"] = platform
         resp = self._request("GET", "/sessions", params=params)
-        return resp.get("data", {}).get("sessions", [])
+        return cast(list[dict[str, Any]], resp.get("data", {}).get("sessions", []))
 
     # =========================================================================
     # ACTIVITY LOGGING
@@ -376,7 +376,7 @@ class ExtensionsClient:
         """
         tagged = [{**event, "sessionId": session_id} for event in events]
         resp = self._request("POST", "/activity", {"events": tagged})
-        return resp.get("data", {})
+        return cast(dict[str, Any], resp.get("data", {}))
 
     def query_activity(
         self,
@@ -402,7 +402,7 @@ class ExtensionsClient:
         if event_type:
             params["type"] = event_type
         resp = self._request("GET", "/activity", params=params)
-        return resp.get("data", {}).get("events", [])
+        return cast(list[dict[str, Any]], resp.get("data", {}).get("events", []))
 
     # =========================================================================
     # HEARTBEAT
@@ -442,9 +442,9 @@ class ExtensionsClient:
         if idle_seconds is not None:
             body["idleSeconds"] = idle_seconds
         if network_latency_ms is not None:
-            body["networkLatencyMs"] = network_latency_ms
+            body["networkLatencyMs"] = int(round(network_latency_ms))  # the API takes whole milliseconds (a fraction was a 422)
         resp = self._request("POST", "/heartbeat", body)
-        return resp.get("data", {})
+        return cast(dict[str, Any], resp.get("data", {}))
 
     # =========================================================================
     # AGENT RUNS
@@ -517,7 +517,7 @@ class ExtensionsClient:
             dict with run results and findings.
         """
         resp = self._request("GET", f"/agents/{run_id}/results")
-        return resp.get("data", resp)
+        return cast(dict[str, Any], resp.get("data", resp))
 
     def cancel_agent_run(self, run_id: str) -> None:
         """Cancel a running or queued agent run.
@@ -606,7 +606,7 @@ class ExtensionsClient:
         if session_id:
             params["sessionId"] = session_id
         resp = self._request("GET", "/security/audit", params=params)
-        return resp.get("data", {}).get("events", [])
+        return cast(list[dict[str, Any]], resp.get("data", {}).get("events", []))
 
     def report_incident(
         self,
@@ -637,7 +637,7 @@ class ExtensionsClient:
         if evidence:
             body["evidence"] = evidence
         resp = self._request("POST", "/security/report", body)
-        return resp.get("data", resp)
+        return cast(dict[str, Any], resp.get("data", resp))
 
     # =========================================================================
     # SESSION DETAILS
@@ -725,9 +725,9 @@ class ExtensionsClient:
         Returns:
             dict with navigation result.
         """
-        return self.send_command_and_wait(
+        return cast(dict[str, Any], self.send_command_and_wait(
             session_id, "navigate", {"url": url, "waitUntil": wait_until, "timeoutMs": timeout_ms}
-        )
+        ))
 
     def click(
         self,
@@ -747,9 +747,9 @@ class ExtensionsClient:
         Returns:
             dict with click result.
         """
-        return self.send_command_and_wait(
+        return cast(dict[str, Any], self.send_command_and_wait(
             session_id, "click", {"selector": selector, "button": button, "doubleClick": double_click}
-        )
+        ))
 
     def fill(self, session_id: str, selector: str, value: str) -> dict[str, Any]:
         """Fill an input field.
@@ -762,7 +762,7 @@ class ExtensionsClient:
         Returns:
             dict with fill result.
         """
-        return self.send_command_and_wait(session_id, "fill", {"selector": selector, "value": value})
+        return cast(dict[str, Any], self.send_command_and_wait(session_id, "fill", {"selector": selector, "value": value}))
 
     def select_option(self, session_id: str, selector: str, value: str) -> dict[str, Any]:
         """Select an option from a ``<select>`` element.
@@ -775,7 +775,7 @@ class ExtensionsClient:
         Returns:
             dict with selection result.
         """
-        return self.send_command_and_wait(session_id, "select", {"selector": selector, "value": value})
+        return cast(dict[str, Any], self.send_command_and_wait(session_id, "select", {"selector": selector, "value": value}))
 
     def hover(self, session_id: str, selector: str) -> None:
         """Hover over an element.
@@ -819,9 +819,9 @@ class ExtensionsClient:
         Returns:
             dict with element details.
         """
-        return self.send_command_and_wait(
+        return cast(dict[str, Any], self.send_command_and_wait(
             session_id, "wait_for_element", {"selector": selector}, timeout=timeout_ms / 1000
-        )
+        ))
 
     def take_screenshot(
         self,
@@ -844,7 +844,7 @@ class ExtensionsClient:
         params: dict[str, Any] = {"fullPage": full_page, "format": format}
         if tab_id is not None:
             params["tabId"] = tab_id
-        return self.send_command_and_wait(session_id, "screenshot", params)
+        return cast(dict[str, Any], self.send_command_and_wait(session_id, "screenshot", params))
 
     def evaluate_js(
         self,
@@ -867,7 +867,7 @@ class ExtensionsClient:
         params: dict[str, Any] = {"script": script, "awaitPromise": await_promise}
         if tab_id is not None:
             params["tabId"] = tab_id
-        return self.send_command_and_wait(session_id, "evaluate", params)
+        return cast(dict[str, Any], self.send_command_and_wait(session_id, "evaluate", params))
 
     def get_dom_snapshot(
         self,
@@ -889,7 +889,7 @@ class ExtensionsClient:
         params: dict[str, Any] = {"maxHtmlBytes": max_html_bytes}
         if tab_id is not None:
             params["tabId"] = tab_id
-        return self.send_command_and_wait(session_id, "dom_snapshot", params)
+        return cast(dict[str, Any], self.send_command_and_wait(session_id, "dom_snapshot", params))
 
     def get_network_log(
         self,
@@ -914,7 +914,7 @@ class ExtensionsClient:
             params["tabId"] = tab_id
         if resource_type:
             params["resourceType"] = resource_type
-        return self.send_command_and_wait(session_id, "get_network_log", params)
+        return cast(dict[str, Any], self.send_command_and_wait(session_id, "get_network_log", params))
 
     def get_console_log(
         self,
@@ -937,7 +937,7 @@ class ExtensionsClient:
         params: dict[str, Any] = {"limit": limit, "level": level}
         if tab_id is not None:
             params["tabId"] = tab_id
-        return self.send_command_and_wait(session_id, "get_console_log", params)
+        return cast(dict[str, Any], self.send_command_and_wait(session_id, "get_console_log", params))
 
     def get_cookies(
         self, session_id: str, url: Optional[str] = None
@@ -954,7 +954,7 @@ class ExtensionsClient:
         params: dict[str, Any] = {}
         if url:
             params["url"] = url
-        return self.send_command_and_wait(session_id, "get_cookies", params)
+        return cast(dict[str, Any], self.send_command_and_wait(session_id, "get_cookies", params))
 
     def get_storage(
         self, session_id: str, tab_id: Optional[int] = None
@@ -971,7 +971,7 @@ class ExtensionsClient:
         params: dict[str, Any] = {}
         if tab_id is not None:
             params["tabId"] = tab_id
-        return self.send_command_and_wait(session_id, "get_storage", params)
+        return cast(dict[str, Any], self.send_command_and_wait(session_id, "get_storage", params))
 
     # =========================================================================
     # ACTIVITY SUMMARY
@@ -1053,7 +1053,7 @@ class ExtensionsClient:
         if metadata:
             body["metadata"] = metadata
         resp = self._request("POST", "/cli/register", body)
-        return resp.get("data", resp)
+        return cast(dict[str, Any], resp.get("data", resp))
 
     def list_cli_agents(self) -> dict[str, Any]:
         """List all online CLI agents for the tenant (seen in last 5 minutes).
@@ -1062,7 +1062,7 @@ class ExtensionsClient:
             dict with keys: agents (list), total (int)
         """
         resp = self._request("GET", "/cli/agents")
-        return resp.get("data", resp)
+        return cast(dict[str, Any], resp.get("data", resp))
 
     def cli_heartbeat(
         self,
@@ -1088,7 +1088,7 @@ class ExtensionsClient:
         if active_personas:
             body["activePersonas"] = active_personas
         resp = self._request("POST", "/cli/heartbeat", body)
-        return resp.get("data", resp)
+        return cast(dict[str, Any], resp.get("data", resp))
 
     def send_cli_message(
         self,
@@ -1114,7 +1114,7 @@ class ExtensionsClient:
             "payload": payload or {},
         }
         resp = self._request("POST", "/cli/message", body)
-        return resp.get("data", resp)
+        return cast(dict[str, Any], resp.get("data", resp))
 
     def respond_to_cli_message(
         self,
@@ -1131,7 +1131,7 @@ class ExtensionsClient:
             dict with keys: messageId, status
         """
         resp = self._request("POST", "/cli/respond", {"messageId": message_id, "response": response})
-        return resp.get("data", resp)
+        return cast(dict[str, Any], resp.get("data", resp))
 
     def get_cli_message_status(self, message_id: str) -> dict[str, Any]:
         """Check the status and response of a bridge message.
@@ -1143,7 +1143,7 @@ class ExtensionsClient:
             dict with message status and response.
         """
         resp = self._request("GET", f"/cli/messages/{message_id}")
-        return resp.get("data", resp)
+        return cast(dict[str, Any], resp.get("data", resp))
 
     def send_and_wait_cli_message(
         self,
@@ -1198,4 +1198,4 @@ class ExtensionsClient:
             dict with key: platforms (list)
         """
         resp = self._request("GET", "/platforms")
-        return resp.get("data", {})
+        return cast(dict[str, Any], resp.get("data", {}))

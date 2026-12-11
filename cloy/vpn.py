@@ -24,12 +24,12 @@ from __future__ import annotations
 import os
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, cast
 
 import httpx
 
 from .auth import build_auth_headers
-from .constants import DEFAULT_BASE_URL, DEFAULT_TIMEOUT, USER_AGENT
+from .constants import DEFAULT_BASE_URL, DEFAULT_TIMEOUT, SDK_HEADERS
 from .exceptions import CloyNotSupportedError, VpnApiError
 from .http_utils import (
     build_request_headers,
@@ -196,7 +196,7 @@ class VpnClient:
             base_url=self._base_url,
             headers={
                 **build_auth_headers(api_key=self._api_key, bearer_token=self._token),
-                "User-Agent": USER_AGENT,
+                **SDK_HEADERS,
             },
             timeout=self._timeout,
         )
@@ -310,7 +310,7 @@ class VpnClient:
             "providerId": provider_id,
             "credentials": credentials,
         })
-        return resp.get("data", resp)
+        return cast(dict[str, Any], resp.get("data", resp))
 
     # =========================================================================
     # CONNECT / DISCONNECT
@@ -344,7 +344,7 @@ class VpnClient:
             dict with operation result.
         """
         resp = self._request("POST", f"/disconnect/{provider_id}")
-        return resp.get("data", resp)
+        return cast(dict[str, Any], resp.get("data", resp))
 
     def get_status(self, provider_id: str) -> VpnStatus:
         """Get current VPN connection status.
@@ -409,7 +409,7 @@ class VpnClient:
             dict with operation result.
         """
         resp = self._request("POST", "/route", {"providerId": provider_id, "cidr": cidr})
-        return resp.get("data", resp)
+        return cast(dict[str, Any], resp.get("data", resp))
 
     def configure_dns(self, provider_id: str, servers: list[str]) -> dict[str, Any]:
         """Configure DNS servers for the VPN tunnel.
@@ -422,7 +422,7 @@ class VpnClient:
             dict with operation result.
         """
         resp = self._request("POST", "/dns", {"providerId": provider_id, "servers": servers})
-        return resp.get("data", resp)
+        return cast(dict[str, Any], resp.get("data", resp))
 
     # =========================================================================
     # CONNECTIONS
@@ -534,7 +534,7 @@ class VpnClient:
             dict with the operation result.
         """
         resp = self._request("POST", f"/health/{provider_id}")
-        return resp.get("data", resp)
+        return cast(dict[str, Any], resp.get("data", resp))
 
     # =========================================================================
     # TAILSCALE
@@ -566,4 +566,4 @@ class VpnClient:
         if tags:
             body["tags"] = tags
         resp = self._request("POST", "/tailscale/auth-key", body)
-        return resp.get("data", resp)
+        return cast(dict[str, Any], resp.get("data", resp))

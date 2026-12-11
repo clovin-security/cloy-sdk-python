@@ -21,10 +21,10 @@ Note:
 from __future__ import annotations
 
 import httpx
-from typing import Any, Literal, Optional, Union
+from typing import Any, Literal, Optional, Union, cast
 
 from .auth import build_auth_headers
-from .constants import DEFAULT_BASE_URL, DEFAULT_TIMEOUT, USER_AGENT
+from .constants import DEFAULT_BASE_URL, DEFAULT_TIMEOUT, SDK_HEADERS
 from .http_utils import parse_response_json
 
 # The named slugs aid completion; any slug the server's provider catalogue lists is accepted.
@@ -115,7 +115,7 @@ class LlmProvidersClient:
         headers = {
             **build_auth_headers(bearer_token=self._token),
             "Content-Type": "application/json",
-            "User-Agent": USER_AGENT,
+            **SDK_HEADERS,
         }
         with httpx.Client(timeout=self._timeout) as client:
             resp = client.request(
@@ -137,7 +137,7 @@ class LlmProvidersClient:
         Returns:
             dict with key: providers (list[{id, name, models, requiredFields}])
         """
-        return self._request("GET", "/supported")
+        return cast(dict[str, Any], self._request("GET", "/supported"))
 
     def list_keys(self) -> dict[str, Any]:
         """List all provider keys configured for the tenant (keys are masked).
@@ -145,7 +145,7 @@ class LlmProvidersClient:
         Returns:
             dict with key: providers (list of masked key records)
         """
-        return self._request("GET", "")
+        return cast(dict[str, Any], self._request("GET", ""))
 
     def upsert_key(
         self,
@@ -168,7 +168,7 @@ class LlmProvidersClient:
         body: dict[str, Any] = {"apiKey": api_key}
         if model:
             body["model"] = model
-        return self._request("POST", f"/{provider}", body)
+        return cast(dict[str, Any], self._request("POST", f"/{provider}", body))
 
     def delete_key(self, provider: LlmProvider) -> None:
         """Remove a provider key for the tenant.
@@ -187,7 +187,7 @@ class LlmProvidersClient:
         Returns:
             dict with keys: success (bool), latencyMs, model, error
         """
-        return self._request("POST", f"/{provider}/test")
+        return cast(dict[str, Any], self._request("POST", f"/{provider}/test"))
 
     def toggle_key(self, provider: LlmProvider, enabled: bool) -> dict[str, Any]:
         """Enable or disable a provider key without deleting it.
@@ -201,7 +201,7 @@ class LlmProvidersClient:
         Returns:
             dict with operation result.
         """
-        return self._request("PATCH", f"/{provider}/toggle", {"enabled": enabled})
+        return cast(dict[str, Any], self._request("PATCH", f"/{provider}/toggle", {"enabled": enabled}))
 
     def get_usage_stats(self) -> dict[str, Any]:
         """Get aggregated BYOK usage statistics for the current billing period.
@@ -209,7 +209,7 @@ class LlmProvidersClient:
         Returns:
             dict with key: stats (list per provider with tokens, calls, cost)
         """
-        return self._request("GET", "/usage")
+        return cast(dict[str, Any], self._request("GET", "/usage"))
 
     def get_usage_logs(
         self,
@@ -232,4 +232,4 @@ class LlmProvidersClient:
         params: dict[str, str] = {"limit": str(limit)}
         if since:
             params["since"] = since
-        return self._request("GET", f"/{provider}/usage-logs", params=params)
+        return cast(dict[str, Any], self._request("GET", f"/{provider}/usage-logs", params=params))

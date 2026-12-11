@@ -68,8 +68,16 @@ from .auth import (
     is_extension_token,
     build_auth_headers,
     build_mcp_auth_headers,
+    classify_credential,
+    validate_api_key,
+    validate_bearer_token,
+    KeyProviderAuth,
 )
-from .constants import SDK_VERSION
+from .constants import SDK_VERSION, SDK_NAME
+from .redaction import redact_secrets
+from .http_utils import set_sdk_warning_handler
+from .exceptions import CloyAuthError, CloySdkWarning
+from .client import request_timeout
 from .middleware import (
     POLL_MS,
     MAX_POLLS,
@@ -97,6 +105,7 @@ from .llm_providers import LlmProvidersClient, LlmProvidersApiError
 from .enterprise_infra import EnterpriseInfraClient, EnterpriseInfraApiError, CONNECTOR_CATEGORIES
 from .rasp import RaspSensorClient, RaspRegisterRequest, build_dlp_rasp_event, RaspApiError
 from .identity import IdentityAdminClient
+from .platform_areas import PLATFORM_AREAS, PlatformArea, PlatformAreaClient, api_key_access_table
 from .entitlements import (
     ENTITLEMENT_MODULES,
     normalize_entitlement_module,
@@ -174,6 +183,16 @@ __all__ = [
     "is_extension_token",
     "build_auth_headers",
     "build_mcp_auth_headers",
+    "classify_credential",
+    "validate_api_key",
+    "validate_bearer_token",
+    "KeyProviderAuth",
+    "SDK_NAME",
+    "redact_secrets",
+    "set_sdk_warning_handler",
+    "CloyAuthError",
+    "CloySdkWarning",
+    "request_timeout",
     # Plugin HTTP middleware (Flask / FastAPI)
     "POLL_MS",
     "MAX_POLLS",
@@ -201,6 +220,10 @@ __all__ = [
     "CONNECTOR_CATEGORIES",
     "RaspSensorClient",
     "IdentityAdminClient",
+    "PLATFORM_AREAS",
+    "PlatformArea",
+    "PlatformAreaClient",
+    "api_key_access_table",
     "RaspRegisterRequest",
     "RaspApiError",
     "build_dlp_rasp_event",

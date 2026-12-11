@@ -18,12 +18,12 @@ Note:
 from __future__ import annotations
 
 import time
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, cast
 
 import httpx
 
 from .auth import build_auth_headers
-from .constants import DEFAULT_BASE_URL, DEFAULT_TIMEOUT, USER_AGENT
+from .constants import DEFAULT_BASE_URL, DEFAULT_TIMEOUT, SDK_HEADERS
 from .exceptions import CloyApiError
 from .http_utils import (
     build_request_headers,
@@ -72,7 +72,7 @@ class McpTokensClient:
         auth_headers = build_auth_headers(api_key=api_key, bearer_token=bearer_token)
         self._http = httpx.Client(
             base_url=self._base,
-            headers={**auth_headers, "User-Agent": USER_AGENT},
+            headers={**auth_headers, **SDK_HEADERS},
             timeout=self._timeout,
         )
 
@@ -133,7 +133,7 @@ class McpTokensClient:
         Returns:
             dict with MCP enablement status.
         """
-        return self._request("GET", "/enabled")
+        return cast(dict[str, Any], self._request("GET", "/enabled"))
 
     def set_enabled(self, enabled: bool) -> dict[str, Any]:
         """Enable or disable MCP for the tenant.
@@ -144,7 +144,7 @@ class McpTokensClient:
         Returns:
             Updated MCP status dict.
         """
-        return self._request("PUT", "/enabled", {"enabled": enabled})
+        return cast(dict[str, Any], self._request("PUT", "/enabled", {"enabled": enabled}))
 
     def list_scopes(self) -> dict[str, Any]:
         """List valid MCP token scopes.
@@ -152,7 +152,7 @@ class McpTokensClient:
         Returns:
             dict with available scope definitions.
         """
-        return self._request("GET", "/scopes")
+        return cast(dict[str, Any], self._request("GET", "/scopes"))
 
     def list_tokens(self) -> dict[str, Any]:
         """List MCP tokens for the tenant.
@@ -160,7 +160,7 @@ class McpTokensClient:
         Returns:
             dict with token metadata (secrets are not returned).
         """
-        return self._request("GET", "")
+        return cast(dict[str, Any], self._request("GET", ""))
 
     def get_token(self, token_id: str) -> dict[str, Any]:
         """Get a single MCP token by ID.
@@ -171,7 +171,7 @@ class McpTokensClient:
         Returns:
             Token metadata dict.
         """
-        return self._request("GET", f"/{token_id}")
+        return cast(dict[str, Any], self._request("GET", f"/{token_id}"))
 
     def create_token(
         self,
@@ -205,7 +205,7 @@ class McpTokensClient:
         }
         if expires_in_days is not None:
             body["expiresInDays"] = expires_in_days
-        return self._request("POST", "", body)
+        return cast(dict[str, Any], self._request("POST", "", body))
 
     def revoke_token(self, token_id: str) -> dict[str, Any]:
         """Revoke a single MCP token.
@@ -216,7 +216,7 @@ class McpTokensClient:
         Returns:
             Revocation result dict.
         """
-        return self._request("DELETE", f"/{token_id}")
+        return cast(dict[str, Any], self._request("DELETE", f"/{token_id}"))
 
     def rotate_token(self, token_id: str) -> dict[str, Any]:
         """Rotate an MCP token (revoke old, issue new secret).
@@ -227,7 +227,7 @@ class McpTokensClient:
         Returns:
             dict with the new token secret (shown once).
         """
-        return self._request("POST", f"/{token_id}/rotate")
+        return cast(dict[str, Any], self._request("POST", f"/{token_id}/rotate"))
 
     def revoke_all(self) -> dict[str, Any]:
         """Revoke all active MCP tokens for the tenant.
@@ -235,4 +235,4 @@ class McpTokensClient:
         Returns:
             Bulk revocation result dict.
         """
-        return self._request("POST", "/revoke-all")
+        return cast(dict[str, Any], self._request("POST", "/revoke-all"))

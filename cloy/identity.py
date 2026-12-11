@@ -8,7 +8,7 @@ from urllib.parse import quote
 import httpx
 
 from .auth import build_auth_headers
-from .constants import DEFAULT_BASE_URL, DEFAULT_TIMEOUT, USER_AGENT
+from .constants import DEFAULT_BASE_URL, DEFAULT_TIMEOUT, SDK_HEADERS
 from .exceptions import CloyApiError
 
 BASE_PATH = "/api/v1/identity"
@@ -50,7 +50,7 @@ class IdentityAdminClient:
         url = f"{self._base_url}{BASE_PATH}{path}"
         headers = {
             "Content-Type": "application/json",
-            "User-Agent": USER_AGENT,
+            **SDK_HEADERS,
             **self._auth_headers,
         }
         with httpx.Client(

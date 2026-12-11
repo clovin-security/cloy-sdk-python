@@ -16,6 +16,7 @@ Note:
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 _SCAN_TYPES = frozenset({
@@ -137,4 +138,41 @@ def normalize_pipeline_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
         camel = "".join(p.title() if i else p for i, p in enumerate(key.split("_")))
         body[camel] = value
 
+    return body
+
+
+def normalize_ingest_body(
+    tool: str,
+    data: Any,
+    target: str | None = None,
+    metadata: dict[str, Any] | None = None,
+    *,
+    tool_name: str | None = None,
+    analysis_persona: str | None = None,
+    callback_url: str | None = None,
+) -> dict[str, Any]:
+    """Build the POST /pipeline/ingest body (toolFormat, target, content; the API refuses ``tool`` / ``data``).
+
+    Args:
+        tool: Tool output format (nessus, sarif, burp, trivy, zap, semgrep, sonarqube, generic_json, generic_csv).
+        data: Raw tool output; a dict or list is sent as JSON text.
+        target: What was scanned; the API requires a non-empty value, so a missing one becomes ``"unspecified"``.
+        metadata: Pipeline metadata.
+        tool_name: Human-readable tool name.
+        analysis_persona: Persona used for false-positive filtering.
+        callback_url: URL to post the results to.
+
+    Returns:
+        Request body with camelCase API field names.
+    """
+    content = data if isinstance(data, str) else json.dumps(data)
+    body: dict[str, Any] = {"toolFormat": tool, "target": target or "unspecified", "content": content}
+    if metadata:
+        body["metadata"] = metadata
+    if tool_name:
+        body["toolName"] = tool_name
+    if analysis_persona:
+        body["analysisPersona"] = analysis_persona
+    if callback_url:
+        body["callbackUrl"] = callback_url
     return body

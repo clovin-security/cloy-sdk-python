@@ -19,10 +19,10 @@ Note:
 from __future__ import annotations
 
 import httpx
-from typing import Any, Optional
+from typing import Any, Optional, cast
 
 from .auth import build_auth_headers
-from .constants import DEFAULT_BASE_URL, DEFAULT_TIMEOUT, USER_AGENT
+from .constants import DEFAULT_BASE_URL, DEFAULT_TIMEOUT, SDK_HEADERS
 from .http_utils import parse_response_json
 
 
@@ -105,7 +105,7 @@ class CollaborationClient:
         headers = {
             **build_auth_headers(api_key=self._api_key, bearer_token=self._bearer_token),
             "Content-Type": "application/json",
-            "User-Agent": USER_AGENT,
+            **SDK_HEADERS,
         }
         with httpx.Client(timeout=self._timeout) as client:
             resp = client.request(
@@ -127,7 +127,7 @@ class CollaborationClient:
         Returns:
             dict with keys: connectors (list), total (int)
         """
-        return self._request("GET", "/connectors")
+        return cast(dict[str, Any], self._request("GET", "/connectors"))
 
     def get_connector(self, connector_id: str) -> dict[str, Any]:
         """Get details for a specific connector.
@@ -138,7 +138,7 @@ class CollaborationClient:
         Returns:
             dict with connector details and configuration schema.
         """
-        return self._request("GET", f"/connectors/{connector_id}")
+        return cast(dict[str, Any], self._request("GET", f"/connectors/{connector_id}"))
 
     def save_connector(
         self,
@@ -156,7 +156,7 @@ class CollaborationClient:
         Returns:
             dict with connector status.
         """
-        return self._request("POST", f"/connectors/{connector_id}", {"credentials": credentials})
+        return cast(dict[str, Any], self._request("POST", f"/connectors/{connector_id}", {"credentials": credentials}))
 
     def remove_connector(self, connector_id: str) -> None:
         """Remove stored credentials for a connector.
@@ -175,7 +175,7 @@ class CollaborationClient:
         Returns:
             dict with keys: success (bool), latencyMs, details, error
         """
-        return self._request("POST", f"/connectors/{connector_id}/test")
+        return cast(dict[str, Any], self._request("POST", f"/connectors/{connector_id}/test"))
 
     def trigger_scan(
         self,
@@ -191,7 +191,7 @@ class CollaborationClient:
         Returns:
             dict with keys: scanId, connectorId, status, startedAt
         """
-        return self._request("POST", f"/connectors/{connector_id}/scan", options or {})
+        return cast(dict[str, Any], self._request("POST", f"/connectors/{connector_id}/scan", options or {}))
 
     def get_scan_history(
         self,
@@ -207,11 +207,11 @@ class CollaborationClient:
         Returns:
             dict with keys: scans (list), total (int)
         """
-        return self._request(
+        return cast(dict[str, Any], self._request(
             "GET",
             f"/connectors/{connector_id}/audit-history",
             params={"limit": str(limit)},
-        )
+        ))
 
     def get_health(self) -> dict[str, Any]:
         """Get aggregate health status for all configured connectors.
@@ -219,4 +219,4 @@ class CollaborationClient:
         Returns:
             dict with keys: healthy, degraded, offline, connectors (list)
         """
-        return self._request("GET", "/health")
+        return cast(dict[str, Any], self._request("GET", "/health"))

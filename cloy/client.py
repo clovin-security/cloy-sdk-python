@@ -19,6 +19,7 @@ Note:
 
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import os
@@ -27,10 +28,12 @@ import secrets
 import time
 
 import httpx
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterator, Literal, Optional
+from typing import Any, Callable, Iterator, Literal, Optional, cast
+from urllib.parse import quote
 
-from .auth import build_auth_headers, is_pipeline_api_key
+from .auth import KeyProviderAuth, build_auth_headers, validate_api_key
 from .exceptions import CloyNotSupportedError
 from .constants import (
     DEFAULT_BASE_URL,
@@ -41,16 +44,39 @@ from .constants import (
     POLL_INTERVAL,
     POLL_INTERVAL_MAX,
     POLL_INTERVAL_MIN,
-    RETRY_BASE_DELAY,
-    RETRY_STATUSES,
-    USER_AGENT,
+    SDK_HEADERS,
 )
-from .exceptions import CloyApiError
-from .http_utils import parse_response_json
+from .exceptions import CloyApiError, CloyAuthError
+from .http_utils import (
+    SdkWarningHandler,
+    emit_sdk_signals,
+    parse_response_json,
+    retry_delay,
+    should_retry,
+)
 from .middleware import validate_target
-from .pipeline_helpers import normalize_pipeline_kwargs, normalize_pipeline_run_body
+from .pipeline_helpers import normalize_ingest_body, normalize_pipeline_kwargs, normalize_pipeline_run_body
 
 logger = logging.getLogger(__name__)
+
+_REQUEST_TIMEOUT: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar(
+    "cloy_request_timeout", default=None
+)
+
+
+@contextmanager
+def request_timeout(seconds: float) -> Iterator[None]:
+    """Override the HTTP timeout for every call made inside the ``with`` block.
+
+    Works for ``CloyClient`` and ``AsyncCloyClient`` (context-local, so
+    concurrent tasks do not affect each other).
+    """
+    token = _REQUEST_TIMEOUT.set(seconds)
+    try:
+        yield
+    finally:
+        _REQUEST_TIMEOUT.reset(token)
+
 
 _TERMINAL_RUN_STATUS_RE = re.compile(r"ended with status:", re.IGNORECASE)
 
@@ -215,7 +241,7 @@ class IngestResult:
     def from_dict(cls, d: dict[str, Any]) -> "IngestResult":
         return cls(
             ingest_id=d.get("ingestId", ""),
-            findings_ingested=d.get("findingsIngested", 0),
+            findings_ingested=d.get("findingsIngested", d.get("rawFindingsCount", 0)),
             true_positives=d.get("truePositives", 0),
             false_positives=d.get("falsePositives", 0),
             status=d.get("status", ""),
@@ -289,21 +315,21 @@ class CloyClient:
         on_response: Optional[Callable[[str, str, int, float, str], None]] = None,
         cache_results: bool = False,
         cache_ttl_secs: float = 30.0,
+        api_key_provider: Optional[Callable[[], str]] = None,
+        on_warning: Optional[SdkWarningHandler] = None,
     ) -> None:
         resolved_key = api_key or os.environ.get("CLOY_API_KEY", "")
         resolved_bearer = bearer_token or os.environ.get("CLOY_BEARER_TOKEN", "")
-        if not resolved_key and not resolved_bearer:
-            raise ValueError(
+        if api_key_provider is None and not resolved_key and not resolved_bearer:
+            raise CloyAuthError(
                 "Cloy API key or bearer token is required. "
-                "Set CLOY_API_KEY / CLOY_BEARER_TOKEN or pass api_key=/bearer_token="
+                "Set CLOY_API_KEY / CLOY_BEARER_TOKEN or pass api_key=/bearer_token=/api_key_provider="
             )
+        if resolved_key:
+            resolved_key = validate_api_key(resolved_key)
         self._api_key = resolved_key
-        if resolved_key and not is_pipeline_api_key(resolved_key):
-            raise ValueError(
-                "Invalid Cloy API key: must be a platform key "
-                "(cloy_live_… / cloy_test_… / cloy_sk_…) and at least 12 characters"
-            )
         self._bearer_token = resolved_bearer
+        self._on_warning = on_warning
         env_base = os.environ.get("CLOY_BASE_URL") or os.environ.get("CLOY_API_URL")
         self._base_url = (base_url or env_base or DEFAULT_BASE_URL).rstrip("/")
         self._timeout = timeout
@@ -316,13 +342,18 @@ class CloyClient:
         self._last_request_id: str = ""
         self._cache: dict[str, tuple[RunResult, float]] = {}
         self._event_handlers: dict[str, list[SdkEventHandler]] = {}
-        auth_headers = build_auth_headers(api_key=self._api_key, bearer_token=self._bearer_token)
+        auth_headers: dict[str, str] = (
+            {}
+            if api_key_provider is not None
+            else build_auth_headers(api_key=self._api_key, bearer_token=self._bearer_token)
+        )
         self._http = httpx.Client(
             base_url=self._base_url,
             headers={
                 **auth_headers,
-                "User-Agent": USER_AGENT,
+                **SDK_HEADERS,
             },
+            auth=KeyProviderAuth(api_key_provider) if api_key_provider is not None else None,
             timeout=self._timeout,
         )
 
@@ -391,12 +422,16 @@ class CloyClient:
         body: Optional[dict[str, Any]] = None,
         params: Optional[dict[str, str]] = None,
         idempotency_key: Optional[str] = None,
+        timeout: Optional[float] = None,
     ) -> dict[str, Any]:
         url = f"/api/v1/pipeline{path}"
         req_id = secrets.token_urlsafe(16)
         extra_headers: dict[str, str] = {
+            **SDK_HEADERS,
             "X-Cloy-Request-Id": req_id,
         }
+        req_timeout = timeout if timeout is not None else _REQUEST_TIMEOUT.get()
+        send_opts: dict[str, Any] = {} if req_timeout is None else {"timeout": req_timeout}
         self._last_request_id = req_id
         if method in IDEMPOTENT_METHODS:
             # Caller-supplied key takes precedence; otherwise auto-generate one.
@@ -411,11 +446,10 @@ class CloyClient:
             self._on_request(method, path, extra_headers)
         start = time.monotonic()
 
-        delay = RETRY_BASE_DELAY
         last_exc: Exception = CloyApiError("No attempts made", 0)
         for attempt in range(MAX_RETRIES + 1):
             try:
-                resp = self._http.request(method, url, json=body, params=params, headers=extra_headers)
+                resp = self._http.request(method, url, json=body, params=params, headers=extra_headers, **send_opts)
             except httpx.TimeoutException as e:
                 self._emit("error", {"method": method, "path": path, "error": str(e), "type": "timeout"})
                 raise CloyApiError(f"Request timed out: {e}", 0) from e
@@ -426,8 +460,9 @@ class CloyClient:
             if resp.status_code == 429:
                 self._emit("rate_limited", {"method": method, "path": path, "status": resp.status_code})
 
-            if resp.status_code not in RETRY_STATUSES:
-                break  # success or non-retryable error
+            emit_sdk_signals(resp, self._on_warning)
+            if not should_retry(method, resp.status_code, explicit_idempotency_key=idempotency_key is not None):
+                break  # success, non-retryable error, or non-idempotent call
 
             if attempt == MAX_RETRIES:
                 last_exc = CloyApiError(f"Server error after {MAX_RETRIES} retries", resp.status_code, {})
@@ -435,14 +470,8 @@ class CloyClient:
                 self._emit("error", {"method": method, "path": path, "status": resp.status_code, "attempts": attempt + 1})
                 break
 
+            delay = retry_delay(attempt, resp)
             self._emit("retry", {"method": method, "path": path, "status": resp.status_code, "attempt": attempt + 1, "delay": delay})
-
-            # Honour Retry-After header (seconds or HTTP-date)
-            retry_after = resp.headers.get("Retry-After", "")
-            try:
-                delay = float(retry_after)
-            except (ValueError, TypeError):
-                delay = min(delay * 2, 60.0)
             time.sleep(delay)
         else:
             if self._on_response:
@@ -536,6 +565,46 @@ class CloyClient:
     def cancel_run(self, run_id: str) -> None:
         """Cancel a running or pending pipeline run."""
         self._request("POST", f"/runs/{run_id}/cancel")
+
+    def update_run_status(
+        self,
+        run_id: str,
+        status: str,
+        source: Optional[str] = None,
+        metadata: Optional[dict[str, Any]] = None,
+    ) -> None:
+        """Record the remediation status an incident tool reports for a run.
+
+        Statuses: open, in_remediation, on_hold, findings_resolved, resolved, closed. The run lifecycle
+        (pending, running, completed) is not changed; setting the status a run already has is a no-op.
+        Needs the ``pipeline:execute`` scope.
+        """
+        body: dict[str, Any] = {"status": status}
+        if source:
+            body["source"] = source
+        if metadata:
+            body["metadata"] = metadata
+        self._request("PATCH", f"/runs/{quote(run_id, safe='')}/remediation-status", body)
+
+    def update_finding_status(
+        self,
+        finding_id: str,
+        status: str,
+        source: Optional[str] = None,
+        run_id: Optional[str] = None,
+        issue_key: Optional[str] = None,
+        note: Optional[str] = None,
+    ) -> None:
+        """Set the status of a finding: open, acknowledged, in_progress, resolved, accepted_risk, false_positive.
+
+        A move the lifecycle does not allow (acknowledged after resolved) raises CloyApiError with status 409;
+        setting the status a finding already has is a no-op. Needs the ``pipeline:execute`` scope.
+        """
+        body: dict[str, Any] = {"status": status}
+        for key, value in (("source", source), ("runId", run_id), ("issueKey", issue_key), ("note", note)):
+            if value:
+                body[key] = value
+        self._request("PATCH", f"/findings/{quote(finding_id, safe='')}/status", body)
 
     def wait_run_via_events(
         self,
@@ -694,13 +763,16 @@ class CloyClient:
         data: str | dict[str, Any],
         target: Optional[str] = None,
         metadata: Optional[dict[str, Any]] = None,
+        *,
+        tool_name: Optional[str] = None,
+        analysis_persona: Optional[str] = None,
+        callback_url: Optional[str] = None,
     ) -> IngestResult:
-        """Ingest security tool output for AI analysis."""
-        body: dict[str, Any] = {"tool": tool, "data": data}
-        if target:
-            body["target"] = target
-        if metadata:
-            body["metadata"] = metadata
+        """Ingest security tool output for AI analysis (``tool`` is the format: nessus, sarif, burp, trivy, zap, semgrep, ...)."""
+        body = normalize_ingest_body(
+            tool, data, target, metadata,
+            tool_name=tool_name, analysis_persona=analysis_persona, callback_url=callback_url,
+        )
         resp = self._request("POST", "/ingest", body)
         return IngestResult.from_dict(resp.get("data", resp))
 
@@ -800,7 +872,7 @@ class CloyClient:
                     resp.status_code,
                     data,
                 )
-            return data
+            return cast(dict[str, Any], data)
         except httpx.RequestError as e:
             raise CloyApiError(f"Network error: {e}", 0) from e
 
@@ -811,27 +883,27 @@ class CloyClient:
     def list_personas(self) -> dict[str, Any]:
         """List all available agent personas."""
         resp = self._request("GET", "/personas")
-        return resp.get("data", {}).get("personas", {})
+        return cast(dict[str, Any], resp.get("data", {}).get("personas", {}))
 
     def list_tools(self) -> dict[str, Any]:
         """List all supported security tool formats for ingestion."""
         resp = self._request("GET", "/tools")
-        return resp.get("data", {}).get("tools", {})
+        return cast(dict[str, Any], resp.get("data", {}).get("tools", {}))
 
     def get_metrics(self) -> dict[str, Any]:
         """Get pipeline usage metrics for the tenant."""
         resp = self._request("GET", "/metrics")
-        return resp.get("data", {})
+        return cast(dict[str, Any], resp.get("data", {}))
 
     def get_template(self, platform: str) -> dict[str, Any]:
         """Get a CI/CD template for a platform (github, gitlab, jenkins, etc.)."""
         resp = self._request("GET", f"/templates/{platform}")
-        return resp.get("data", resp)
+        return cast(dict[str, Any], resp.get("data", resp))
 
     def health(self) -> dict[str, str]:
         """Check pipeline API health."""
         resp = self._request("GET", "/health")
-        return resp.get("data", resp)
+        return cast(dict[str, str], resp.get("data", resp))
 
     # =========================================================================
     # RUN MANAGEMENT (extended)
@@ -861,7 +933,7 @@ class CloyClient:
         if until:
             params["until"] = until
         resp = self._request("GET", "/runs", params=params)
-        return resp.get("data", resp)
+        return cast(dict[str, Any], resp.get("data", resp))
 
     def compare_runs(self, run_id1: str, run_id2: str) -> dict[str, Any]:
         """Compare findings between two pipeline runs.
@@ -1033,6 +1105,8 @@ class AsyncCloyClient:
         on_response: Optional[Callable[[str, str, int, float, str], None]] = None,
         cache_results: bool = False,
         cache_ttl_secs: float = 30.0,
+        api_key_provider: Optional[Callable[[], str]] = None,
+        on_warning: Optional[SdkWarningHandler] = None,
     ) -> None:
         """Initialize the AsyncCloyClient.
 
@@ -1061,18 +1135,16 @@ class AsyncCloyClient:
         """
         resolved_key = api_key or os.environ.get("CLOY_API_KEY", "")
         resolved_bearer = bearer_token or os.environ.get("CLOY_BEARER_TOKEN", "")
-        if not resolved_key and not resolved_bearer:
-            raise ValueError(
+        if api_key_provider is None and not resolved_key and not resolved_bearer:
+            raise CloyAuthError(
                 "Cloy API key or bearer token is required. "
-                "Set CLOY_API_KEY / CLOY_BEARER_TOKEN or pass api_key=/bearer_token="
+                "Set CLOY_API_KEY / CLOY_BEARER_TOKEN or pass api_key=/bearer_token=/api_key_provider="
             )
+        if resolved_key:
+            resolved_key = validate_api_key(resolved_key)
         self._api_key = resolved_key
-        if resolved_key and not is_pipeline_api_key(resolved_key):
-            raise ValueError(
-                "Invalid Cloy API key: must be a platform key "
-                "(cloy_live_… / cloy_test_… / cloy_sk_…) and at least 12 characters"
-            )
         self._bearer_token = resolved_bearer
+        self._on_warning = on_warning
         env_base = os.environ.get("CLOY_BASE_URL") or os.environ.get("CLOY_API_URL")
         self._base_url = (base_url or env_base or DEFAULT_BASE_URL).rstrip("/")
         self._timeout = timeout
@@ -1085,13 +1157,18 @@ class AsyncCloyClient:
         self._last_request_id: str = ""
         self._cache: dict[str, tuple[RunResult, float]] = {}
         self._event_handlers: dict[str, list[SdkEventHandler]] = {}
-        auth_headers = build_auth_headers(api_key=self._api_key, bearer_token=self._bearer_token)
+        auth_headers: dict[str, str] = (
+            {}
+            if api_key_provider is not None
+            else build_auth_headers(api_key=self._api_key, bearer_token=self._bearer_token)
+        )
         self._http = httpx.AsyncClient(
             base_url=self._base_url,
             headers={
                 **auth_headers,
-                "User-Agent": USER_AGENT,
+                **SDK_HEADERS,
             },
+            auth=KeyProviderAuth(api_key_provider) if api_key_provider is not None else None,
             timeout=self._timeout,
         )
 
@@ -1156,13 +1233,17 @@ class AsyncCloyClient:
         body: Optional[dict[str, Any]] = None,
         params: Optional[dict[str, str]] = None,
         idempotency_key: Optional[str] = None,
+        timeout: Optional[float] = None,
     ) -> dict[str, Any]:
         import asyncio as _asyncio
         url = f"/api/v1/pipeline{path}"
         req_id = secrets.token_urlsafe(16)
         extra_headers: dict[str, str] = {
+            **SDK_HEADERS,
             "X-Cloy-Request-Id": req_id,
         }
+        req_timeout = timeout if timeout is not None else _REQUEST_TIMEOUT.get()
+        send_opts: dict[str, Any] = {} if req_timeout is None else {"timeout": req_timeout}
         self._last_request_id = req_id
         if method in IDEMPOTENT_METHODS:
             extra_headers["Idempotency-Key"] = idempotency_key or secrets.token_urlsafe(24)
@@ -1176,12 +1257,11 @@ class AsyncCloyClient:
             self._on_request(method, path, extra_headers)
         start = time.monotonic()
 
-        delay = RETRY_BASE_DELAY
         last_exc: Exception = CloyApiError("No attempts made", 0)
         resp: httpx.Response | None = None
         for attempt in range(MAX_RETRIES + 1):
             try:
-                resp = await self._http.request(method, url, json=body, params=params, headers=extra_headers)
+                resp = await self._http.request(method, url, json=body, params=params, headers=extra_headers, **send_opts)
             except httpx.TimeoutException as e:
                 self._emit("error", {"method": method, "path": path, "error": str(e), "type": "timeout"})
                 raise CloyApiError(f"Request timed out: {e}", 0) from e
@@ -1192,7 +1272,8 @@ class AsyncCloyClient:
             if resp.status_code == 429:
                 self._emit("rate_limited", {"method": method, "path": path, "status": resp.status_code})
 
-            if resp.status_code not in RETRY_STATUSES:
+            emit_sdk_signals(resp, self._on_warning)
+            if not should_retry(method, resp.status_code, explicit_idempotency_key=idempotency_key is not None):
                 break
 
             if attempt == MAX_RETRIES:
@@ -1206,13 +1287,8 @@ class AsyncCloyClient:
                     self._on_response(method, path, resp.status_code, time.monotonic() - start, self._last_request_id)
                 break
 
+            delay = retry_delay(attempt, resp)
             self._emit("retry", {"method": method, "path": path, "status": resp.status_code, "attempt": attempt + 1, "delay": delay})
-
-            retry_after = resp.headers.get("Retry-After", "")
-            try:
-                delay = float(retry_after)
-            except (ValueError, TypeError):
-                delay = min(delay * 2, 60.0)
             await _asyncio.sleep(delay)
         else:
             if resp is not None and self._on_response:
@@ -1304,6 +1380,37 @@ class AsyncCloyClient:
             run_id: ID of the run to cancel.
         """
         await self._request("POST", f"/runs/{run_id}/cancel")
+
+    async def update_run_status(
+        self,
+        run_id: str,
+        status: str,
+        source: Optional[str] = None,
+        metadata: Optional[dict[str, Any]] = None,
+    ) -> None:
+        """Record the remediation status an incident tool reports for a run (async); see the sync method."""
+        body: dict[str, Any] = {"status": status}
+        if source:
+            body["source"] = source
+        if metadata:
+            body["metadata"] = metadata
+        await self._request("PATCH", f"/runs/{quote(run_id, safe='')}/remediation-status", body)
+
+    async def update_finding_status(
+        self,
+        finding_id: str,
+        status: str,
+        source: Optional[str] = None,
+        run_id: Optional[str] = None,
+        issue_key: Optional[str] = None,
+        note: Optional[str] = None,
+    ) -> None:
+        """Set the status of a finding (async); see the sync method."""
+        body: dict[str, Any] = {"status": status}
+        for key, value in (("source", source), ("runId", run_id), ("issueKey", issue_key), ("note", note)):
+            if value:
+                body[key] = value
+        await self._request("PATCH", f"/findings/{quote(finding_id, safe='')}/status", body)
 
     async def wait_run_via_events(
         self,
@@ -1440,13 +1547,16 @@ class AsyncCloyClient:
         Args:
             tool: Security tool name (e.g. "nmap", "burp", "zap").
             data: Tool output data (string or dict).
-            **kwargs: Additional keyword arguments (target, metadata).
+            **kwargs: Additional keyword arguments (target, metadata, tool_name, analysis_persona, callback_url).
 
         Returns:
             IngestResult with ingestion statistics.
         """
-        body: dict[str, Any] = {"tool": tool, "data": data}
-        body.update({_camel(k): v for k, v in kwargs.items() if v is not None})
+        body = normalize_ingest_body(
+            tool, data, kwargs.get("target"), kwargs.get("metadata"),
+            tool_name=kwargs.get("tool_name"), analysis_persona=kwargs.get("analysis_persona"),
+            callback_url=kwargs.get("callback_url"),
+        )
         resp = await self._request("POST", "/ingest", body)
         return IngestResult.from_dict(resp.get("data", resp))
 
@@ -1482,7 +1592,7 @@ class AsyncCloyClient:
         if until:
             params["until"] = until
         resp = await self._request("GET", "/runs", params=params)
-        return resp.get("data", resp)
+        return cast(dict[str, Any], resp.get("data", resp))
 
     async def compare_runs(self, run_id1: str, run_id2: str) -> dict[str, Any]:
         """Compare findings between two pipeline runs (async).
@@ -1528,7 +1638,7 @@ class AsyncCloyClient:
             dict with usage metrics.
         """
         resp = await self._request("GET", "/metrics")
-        return resp.get("data", {})
+        return cast(dict[str, Any], resp.get("data", {}))
 
     async def health(self) -> dict[str, str]:
         """Check pipeline API health (async).
@@ -1537,7 +1647,7 @@ class AsyncCloyClient:
             dict with health status.
         """
         resp = await self._request("GET", "/health")
-        return resp.get("data", resp)
+        return cast(dict[str, str], resp.get("data", resp))
 
     # =========================================================================
     # SWARMS

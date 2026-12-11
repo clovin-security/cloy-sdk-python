@@ -9,7 +9,7 @@ attestation, or an explicit workload/identity-context field does.
 from __future__ import annotations
 
 import json
-from typing import Any, Iterator, Mapping, Optional
+from typing import Any, Generator, Mapping, Optional
 
 import httpx
 
@@ -135,7 +135,9 @@ class ProxyIdentityAuth(httpx.Auth):
     def __init__(self, **identity: Any) -> None:
         self._identity = dict(identity)
 
-    def auth_flow(self, request: httpx.Request) -> Iterator[httpx.Request]:
+    def auth_flow(
+        self, request: httpx.Request
+    ) -> Generator[httpx.Request, httpx.Response, None]:
         injected = merge_proxy_identity_headers(
             {key: value for key, value in request.headers.items()}, **self._identity
         )

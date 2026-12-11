@@ -18,12 +18,12 @@ Note:
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Optional, cast
 
 import httpx
 
 from .auth import build_auth_headers
-from .constants import DEFAULT_BASE_URL, DEFAULT_TIMEOUT, USER_AGENT
+from .constants import DEFAULT_BASE_URL, DEFAULT_TIMEOUT, SDK_HEADERS
 from .http_utils import parse_response_json
 
 
@@ -106,7 +106,7 @@ class SiemClient:
         headers = {
             **build_auth_headers(api_key=self._api_key, bearer_token=self._bearer_token),
             "Content-Type": "application/json",
-            "User-Agent": USER_AGENT,
+            **SDK_HEADERS,
         }
         with httpx.Client(timeout=self._timeout) as client:
             try:
@@ -133,7 +133,7 @@ class SiemClient:
         Returns:
             dict with key: platforms (list of status dicts)
         """
-        return self._request("GET", "/status")
+        return cast(dict[str, Any], self._request("GET", "/status"))
 
     def get_activity(
         self,
@@ -156,7 +156,7 @@ class SiemClient:
             params["since"] = since
         if platform:
             params["platform"] = platform
-        return self._request("GET", "/activity", params=params)
+        return cast(dict[str, Any], self._request("GET", "/activity", params=params))
 
     # =========================================================================
     # ELASTICSEARCH
@@ -185,7 +185,7 @@ class SiemClient:
         body: dict[str, Any] = {"index": index, "query": query, "size": size, "from": from_}
         if sort:
             body["sort"] = sort
-        return self._request("POST", "/elasticsearch/search", body)
+        return cast(dict[str, Any], self._request("POST", "/elasticsearch/search", body))
 
     def list_indices(self) -> dict[str, Any]:
         """List all Elasticsearch indices.
@@ -193,7 +193,7 @@ class SiemClient:
         Returns:
             dict with key: indices (list[{name, health, docsCount, size}])
         """
-        return self._request("GET", "/elasticsearch/indices")
+        return cast(dict[str, Any], self._request("GET", "/elasticsearch/indices"))
 
     def create_index(
         self,
@@ -209,11 +209,11 @@ class SiemClient:
         Returns:
             dict with creation result.
         """
-        return self._request(
+        return cast(dict[str, Any], self._request(
             "POST",
             "/elasticsearch/create-index",
             {"indexName": index_name, "mapping": mapping},
-        )
+        ))
 
     def delete_index(self, index_name: str) -> dict[str, Any]:
         """Delete an Elasticsearch index.
@@ -221,7 +221,7 @@ class SiemClient:
         Args:
             index_name: Name of the index to delete.
         """
-        return self._request("DELETE", f"/elasticsearch/index/{index_name}")
+        return cast(dict[str, Any], self._request("DELETE", f"/elasticsearch/index/{index_name}"))
 
     def get_cluster_stats(self) -> dict[str, Any]:
         """Get Elasticsearch cluster health and statistics.
@@ -229,7 +229,7 @@ class SiemClient:
         Returns:
             dict with cluster statistics.
         """
-        return self._request("GET", "/elasticsearch/cluster-stats")
+        return cast(dict[str, Any], self._request("GET", "/elasticsearch/cluster-stats"))
 
     # =========================================================================
     # ELASTICSEARCH ALERT RULES
@@ -247,7 +247,7 @@ class SiemClient:
         params: dict[str, str] = {}
         if active is not None:
             params["active"] = str(active).lower()
-        return self._request("GET", "/elasticsearch/rules", params=params)
+        return cast(dict[str, Any], self._request("GET", "/elasticsearch/rules", params=params))
 
     def get_rule(self, rule_id: str) -> dict[str, Any]:
         """Get a specific Elasticsearch alert rule.
@@ -258,7 +258,7 @@ class SiemClient:
         Returns:
             dict with rule details.
         """
-        return self._request("GET", f"/elasticsearch/rules/{rule_id}")
+        return cast(dict[str, Any], self._request("GET", f"/elasticsearch/rules/{rule_id}"))
 
     def create_rule(
         self,
@@ -292,7 +292,7 @@ class SiemClient:
             body["description"] = description
         if schedule:
             body["schedule"] = schedule
-        return self._request("POST", "/elasticsearch/rules", body)
+        return cast(dict[str, Any], self._request("POST", "/elasticsearch/rules", body))
 
     def update_rule(self, rule_id: str, **updates: Any) -> dict[str, Any]:
         """Update an existing Elasticsearch alert rule.
@@ -305,7 +305,7 @@ class SiemClient:
             dict with updated rule details.
         """
         body = {k: v for k, v in updates.items() if v is not None}
-        return self._request("PUT", f"/elasticsearch/rules/{rule_id}", body)
+        return cast(dict[str, Any], self._request("PUT", f"/elasticsearch/rules/{rule_id}", body))
 
     def delete_rule(self, rule_id: str) -> None:
         """Delete an Elasticsearch alert rule.
@@ -324,7 +324,7 @@ class SiemClient:
         Returns:
             dict with activation result.
         """
-        return self._request("POST", f"/elasticsearch/rules/{rule_id}/activate")
+        return cast(dict[str, Any], self._request("POST", f"/elasticsearch/rules/{rule_id}/activate"))
 
     def deactivate_rule(self, rule_id: str) -> dict[str, Any]:
         """Deactivate an alert rule without deleting it.
@@ -335,7 +335,7 @@ class SiemClient:
         Returns:
             dict with deactivation result.
         """
-        return self._request("POST", f"/elasticsearch/rules/{rule_id}/deactivate")
+        return cast(dict[str, Any], self._request("POST", f"/elasticsearch/rules/{rule_id}/deactivate"))
 
     # =========================================================================
     # WAZUH
@@ -364,7 +364,7 @@ class SiemClient:
             params["level"] = str(level)
         if agent_id:
             params["agentId"] = agent_id
-        return self._request("GET", "/wazuh/alerts", params=params)
+        return cast(dict[str, Any], self._request("GET", "/wazuh/alerts", params=params))
 
     def list_wazuh_agents(
         self,
@@ -383,7 +383,7 @@ class SiemClient:
         params: dict[str, str] = {"limit": str(limit)}
         if status:
             params["status"] = status
-        return self._request("GET", "/wazuh/agents", params=params)
+        return cast(dict[str, Any], self._request("GET", "/wazuh/agents", params=params))
 
     def list_wazuh_rules(
         self,
@@ -406,7 +406,7 @@ class SiemClient:
             params["search"] = search
         if level is not None:
             params["level"] = str(level)
-        return self._request("GET", "/wazuh/rules", params=params)
+        return cast(dict[str, Any], self._request("GET", "/wazuh/rules", params=params))
 
     def trigger_wazuh_active_response(
         self,
@@ -430,4 +430,4 @@ class SiemClient:
         body: dict[str, Any] = {"agentId": agent_id, "command": command}
         if arguments:
             body["arguments"] = arguments
-        return self._request("POST", "/wazuh/active-response", body)
+        return cast(dict[str, Any], self._request("POST", "/wazuh/active-response", body))

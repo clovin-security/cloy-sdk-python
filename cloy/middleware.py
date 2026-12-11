@@ -30,7 +30,7 @@ import logging
 import os
 import re
 import time
-from typing import Awaitable, Callable, Mapping, TypeVar
+from typing import Any, Awaitable, Callable, Mapping, TypeVar
 from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
@@ -305,7 +305,7 @@ def make_rate_limiter(
 # Flask
 # ---------------------------------------------------------------------------
 
-def flask_security_headers(jira: bool = False):
+def flask_security_headers(jira: bool = False) -> Callable[[Any], Any]:
     """Flask ``before_request`` / ``after_request`` helper — attach to after_request.
 
     Adds security headers to all responses. Use Jira variant for
@@ -319,7 +319,7 @@ def flask_security_headers(jira: bool = False):
     """
     headers = SECURITY_HEADERS_JIRA if jira else SECURITY_HEADERS
 
-    def _apply(response):
+    def _apply(response: Any) -> Any:
         for key, value in headers.items():
             response.headers[key] = value
         return response
@@ -327,7 +327,7 @@ def flask_security_headers(jira: bool = False):
     return _apply
 
 
-def flask_cors_headers():
+def flask_cors_headers() -> Callable[[Any], Any]:
     """Flask ``after_request`` CORS helper.
 
     Reads allowed origins from the ``CORS_ALLOWED_ORIGINS`` environment
@@ -337,7 +337,7 @@ def flask_cors_headers():
         Flask ``after_request`` decorator function.
     """
 
-    def _apply(response):
+    def _apply(response: Any) -> Any:
         from flask import request
 
         allowed = os.environ.get("CORS_ALLOWED_ORIGINS")
@@ -352,14 +352,14 @@ def flask_cors_headers():
     return _apply
 
 
-def flask_handle_options():
+def flask_handle_options() -> Callable[[], Any]:
     """Flask ``before_request`` — respond to OPTIONS with 204.
 
     Returns:
         Flask ``before_request`` decorator function.
     """
 
-    def _handler():
+    def _handler() -> Any:
         from flask import request, make_response
 
         if request.method == "OPTIONS":
@@ -370,7 +370,7 @@ def flask_handle_options():
     return _handler
 
 
-def flask_rate_limit(limiter: RateLimiter | None = None):
+def flask_rate_limit(limiter: RateLimiter | None = None) -> Callable[[], Any]:
     """Flask ``before_request`` rate-limit decorator factory.
 
     Args:
@@ -382,7 +382,7 @@ def flask_rate_limit(limiter: RateLimiter | None = None):
     """
     rl = limiter or make_rate_limiter()
 
-    def _handler():
+    def _handler() -> Any:
         from flask import request, jsonify, make_response
 
         ip = rl.client_ip_from_headers(request.headers, request.remote_addr)
@@ -393,7 +393,7 @@ def flask_rate_limit(limiter: RateLimiter | None = None):
     return _handler
 
 
-def flask_validate_cloy_webhook():
+def flask_validate_cloy_webhook() -> Callable[[], Any]:
     """Flask ``before_request`` — verify ``X-Cloy-Signature`` on webhook routes.
 
     Returns:
@@ -402,7 +402,7 @@ def flask_validate_cloy_webhook():
         is not configured.
     """
 
-    def _handler():
+    def _handler() -> Any:
         from flask import request, jsonify, make_response
 
         raw = request.get_data(cache=True)
@@ -435,16 +435,16 @@ class SecurityHeadersMiddleware:
         jira: If True, uses ``SAMEORIGIN`` for ``X-Frame-Options``.
     """
 
-    def __init__(self, app, *, jira: bool = False):
+    def __init__(self, app: Any, *, jira: bool = False) -> None:
         self.app = app
         self.headers = SECURITY_HEADERS_JIRA if jira else SECURITY_HEADERS
 
-    async def __call__(self, scope, receive, send):
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
 
-        async def send_wrapper(message):
+        async def send_wrapper(message: Any) -> None:
             if message["type"] == "http.response.start":
                 headers = list(message.get("headers", []))
                 for key, value in self.headers.items():
@@ -468,10 +468,10 @@ class CorsMiddleware:
         app: ASGI application.
     """
 
-    def __init__(self, app):
+    def __init__(self, app: Any) -> None:
         self.app = app
 
-    async def __call__(self, scope, receive, send):
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
@@ -494,7 +494,7 @@ class CorsMiddleware:
             await send({"type": "http.response.body", "body": b""})
             return
 
-        async def send_wrapper(message):
+        async def send_wrapper(message: Any) -> None:
             if message["type"] == "http.response.start" and cors_origin:
                 headers = list(message.get("headers", []))
                 headers.append((b"access-control-allow-origin", cors_origin.encode()))
@@ -522,11 +522,11 @@ class RateLimitMiddleware:
         limiter: Optional RateLimiter instance. Creates a default one if not provided.
     """
 
-    def __init__(self, app, limiter: RateLimiter | None = None):
+    def __init__(self, app: Any, limiter: RateLimiter | None = None) -> None:
         self.app = app
         self.limiter = limiter or make_rate_limiter()
 
-    async def __call__(self, scope, receive, send):
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
@@ -546,7 +546,7 @@ class RateLimitMiddleware:
         await self.app(scope, receive, send)
 
 
-async def fastapi_validate_cloy_webhook(request) -> None:
+async def fastapi_validate_cloy_webhook(request: Any) -> None:
     """FastAPI dependency — verify Clovin webhook signature.
 
     Attach to webhook routes to automatically validate the

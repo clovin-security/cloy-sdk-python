@@ -19,10 +19,10 @@ Note:
 from __future__ import annotations
 
 import httpx
-from typing import Any, Optional
+from typing import Any, Optional, cast
 
 from .auth import build_auth_headers
-from .constants import DEFAULT_BASE_URL, DEFAULT_TIMEOUT, USER_AGENT
+from .constants import DEFAULT_BASE_URL, DEFAULT_TIMEOUT, SDK_HEADERS
 from .http_utils import parse_response_json
 
 
@@ -85,7 +85,7 @@ class EnterpriseInfraClient:
     Usage:
         client = EnterpriseInfraClient(bearer_token="ey...")
         client.save_connector("siem", "splunk", {"host": "...", "token": "..."})
-        result = client.test_connector("siem", "splunk")
+        result = client.test_connector("siem", "splunk", {"host": "...", "token": "..."})
     """
 
     def __init__(
@@ -130,12 +130,20 @@ class EnterpriseInfraClient:
         headers = {
             **build_auth_headers(bearer_token=self._token),
             "Content-Type": "application/json",
-            "User-Agent": USER_AGENT,
+            **SDK_HEADERS,
         }
         with httpx.Client(timeout=self._timeout) as client:
             resp = client.request(
                 method, url, json=body, params=params, headers=headers
             )
+            if resp.is_success:
+                try:
+                    bare = resp.json()
+                except ValueError:
+                    bare = None
+                if isinstance(bare, list):
+                    # some category routes answer a bare JSON list (GET /{category}/connectors)
+                    return bare
             data = parse_response_json(resp, error_factory=EnterpriseInfraApiError)
             if resp.is_error:
                 msg = data.get("detail") or data.get("message") or resp.reason_phrase
@@ -152,11 +160,12 @@ class EnterpriseInfraClient:
 
     def list_connectors(self, category: str) -> dict[str, Any]:
         """Connectors of one category."""
-        return self._request("GET", f"/{category}/connectors")
+        out = self._request("GET", f"/{category}/connectors")
+        return {"connectors": out} if isinstance(out, list) else cast(dict[str, Any], out)
 
     def get_connector(self, category: str, connector_id: str) -> dict[str, Any]:
         """One connector with its connection state."""
-        return self._request("GET", f"/{category}/connectors/{connector_id}")
+        return cast(dict[str, Any], self._request("GET", f"/{category}/connectors/{connector_id}"))
 
     # =========================================================================
     # CONNECTOR MANAGEMENT
@@ -164,24 +173,27 @@ class EnterpriseInfraClient:
 
     def save_connector(self, category: str, connector_id: str, credentials: dict[str, Any]) -> dict[str, Any]:
         """Store credentials for a connector."""
-        return self._request("POST", f"/{category}/connectors/{connector_id}", {"credentials": credentials})
+        return cast(dict[str, Any], self._request("POST", f"/{category}/connectors/{connector_id}", {"credentials": credentials}))
 
     def remove_connector(self, category: str, connector_id: str) -> None:
         """Disconnect a connector."""
         self._request("DELETE", f"/{category}/connectors/{connector_id}")
 
-    def test_connector(self, category: str, connector_id: str) -> dict[str, Any]:
-        """Check that the stored credentials work."""
-        return self._request("POST", f"/{category}/connectors/{connector_id}/test")
+    def test_connector(self, category: str, connector_id: str, credentials: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        """Test a connector. Most categories test the ``credentials`` you pass (the route requires a body); ``collaboration`` tests the stored ones."""
+        return cast(
+            dict[str, Any],
+            self._request("POST", f"/{category}/connectors/{connector_id}/test", {"credentials": credentials or {}}),
+        )
 
     def trigger_scan(self, category: str, connector_id: str, options: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         """Start a connector scan. Only categories with a scan route accept it (today: ``collaboration``)."""
-        return self._request("POST", f"/{category}/connectors/{connector_id}/scan", options or {})
+        return cast(dict[str, Any], self._request("POST", f"/{category}/connectors/{connector_id}/scan", options or {}))
 
     def get_scan_history(self, category: str, connector_id: str, limit: int = 20) -> dict[str, Any]:
         """Audit history of a connector's scans (today: ``collaboration``)."""
-        return self._request("GET", f"/{category}/connectors/{connector_id}/audit-history", params={"limit": str(limit)})
+        return cast(dict[str, Any], self._request("GET", f"/{category}/connectors/{connector_id}/audit-history", params={"limit": str(limit)}))
 
     def get_health(self, category: str) -> dict[str, Any]:
         """Health of the configured connectors in one category."""
-        return self._request("GET", f"/{category}/health")
+        return cast(dict[str, Any], self._request("GET", f"/{category}/health"))

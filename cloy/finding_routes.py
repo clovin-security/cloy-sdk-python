@@ -23,19 +23,40 @@ from __future__ import annotations
 import time
 
 import httpx
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, cast
 
 from .auth import assert_rest_credential, build_auth_headers
 from .constants import (
     DEFAULT_BASE_URL,
     DEFAULT_TIMEOUT,
-    USER_AGENT,
+    SDK_HEADERS,
 )
 from .http_utils import (
     build_request_headers,
     parse_response_json,
     request_with_retries,
 )
+
+
+_SEVERITY_ORDER = ("info", "low", "medium", "high", "critical")
+
+
+def _filters_to_conditions(filters: Optional[dict[str, Any]]) -> dict[str, Any]:
+    """Translate the client's ``filters`` into the backend's ``conditions``.
+
+    The backend matches on one minimum severity, so ``severities`` becomes the lowest listed severity as ``min_severity``;
+    ``types`` and ``personas`` pass through. ``minCvss`` has no backend field and is not sent.
+    """
+    out: dict[str, Any] = {}
+    if not filters:
+        return out
+    ranked = [s for s in _SEVERITY_ORDER if s in {str(x).lower() for x in filters.get("severities") or []}]
+    if ranked:
+        out["min_severity"] = ranked[0]
+    for key in ("types", "personas"):
+        if filters.get(key):
+            out[key] = filters[key]
+    return out
 
 
 class FindingRoutesApiError(Exception):
@@ -109,7 +130,7 @@ class FindingRoutesClient:
             base_url=self._base,
             headers={
                 **build_auth_headers(bearer_token=self._token),
-                "User-Agent": USER_AGENT,
+                **SDK_HEADERS,
             },
             timeout=self._timeout,
         )
@@ -179,7 +200,7 @@ class FindingRoutesClient:
         Returns:
             dict with keys: routes (list), total (int)
         """
-        return self._request("GET", "")
+        return cast(dict[str, Any], self._request("GET", ""))
 
     def create_route(
         self,
@@ -204,13 +225,14 @@ class FindingRoutesClient:
         """
         body: dict[str, Any] = {
             "name": name,
-            "destination": destination,
-            "destinationConfig": destination_config,
+            "destination_type": destination,
+            "destination_config": destination_config,
             "enabled": enabled,
         }
-        if filters:
-            body["filters"] = filters
-        return self._request("POST", "", body)
+        conditions = _filters_to_conditions(filters)
+        if conditions:
+            body["conditions"] = conditions
+        return cast(dict[str, Any], self._request("POST", "", body))
 
     def get_route(self, route_id: str) -> dict[str, Any]:
         """Get a specific finding route by ID.
@@ -221,7 +243,7 @@ class FindingRoutesClient:
         Returns:
             dict with route details.
         """
-        return self._request("GET", f"/{route_id}")
+        return cast(dict[str, Any], self._request("GET", f"/{route_id}"))
 
     def update_route(
         self,
@@ -237,8 +259,19 @@ class FindingRoutesClient:
         Returns:
             dict with updated route details.
         """
-        body = {k: v for k, v in updates.items() if v is not None}
-        return self._request("PATCH", f"/{route_id}", body)
+        body: dict[str, Any] = {}
+        for key, value in updates.items():
+            if value is None:
+                continue
+            if key == "destination":
+                body["destination_type"] = value
+            elif key in ("destinationConfig", "destination_config"):
+                body["destination_config"] = value
+            elif key == "filters":
+                body["conditions"] = _filters_to_conditions(value)
+            else:
+                body[key] = value
+        return cast(dict[str, Any], self._request("PATCH", f"/{route_id}", body))
 
     def delete_route(self, route_id: str) -> None:
         """Delete a finding route.
@@ -266,4 +299,4 @@ class FindingRoutesClient:
         body: dict[str, Any] = {"routeId": route_id}
         if sample_finding:
             body["sampleFinding"] = sample_finding
-        return self._request("POST", "/test", body)
+        return cast(dict[str, Any], self._request("POST", "/test", body))

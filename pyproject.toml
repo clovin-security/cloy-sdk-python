@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cloy-sdk"
-version = "1.0.0"
+version = "2.0.2"
 description = "Clovin Security SDK — Python client for pipeline scans, extension sessions, VPN access, and traffic proxy"
 readme = "README.md"
 license = { text = "MIT" }
