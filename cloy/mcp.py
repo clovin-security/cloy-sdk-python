@@ -9,7 +9,7 @@ Usage:
     from cloy import McpClient, McpApiError
     client = McpClient(bearer_token="eyJ...")
     catalog = client.list_catalog()
-    conn = client.connect("postgres-mcp", {"connectionString": "..."})
+    conn = client.connect("postgres-mcp", "PostgreSQL", "npx:-y,@modelcontextprotocol/server-postgres", config={"connectionString": "..."})
 
 Note:
     Base URL: /api/v1/integrations/mcp-servers
@@ -68,7 +68,7 @@ class McpClient:
     Usage:
         client = McpClient(bearer_token="ey...")
         catalog = client.list_catalog()
-        conn = client.connect("postgres-mcp", {"connectionString": "..."})
+        conn = client.connect("postgres-mcp", "PostgreSQL", "npx:-y,@modelcontextprotocol/server-postgres", config={"connectionString": "..."})
 
     Note:
         All POST requests include an Idempotency-Key header
@@ -146,8 +146,9 @@ class McpClient:
         path: str,
         body: Optional[Any] = None,
         params: Optional[dict[str, str]] = None,
+        prefix: str = "/api/v1/integrations/mcp-servers",
     ) -> Any:
-        url = f"/api/v1/integrations/mcp-servers{path}"
+        url = f"{prefix}{path}"
         extra_headers, req_id = build_request_headers(method)
         self._last_request_id = req_id
 
@@ -224,24 +225,35 @@ class McpClient:
     def connect(
         self,
         server_id: str,
-        config: dict[str, Any],
-        name: Optional[str] = None,
+        server_name: str,
+        server_url: str,
+        config: Optional[dict[str, Any]] = None,
+        credentials: Optional[dict[str, str]] = None,
     ) -> dict[str, Any]:
         """Connect to an MCP server from the catalog.
 
         The server will be provisioned and made available to AI agents.
 
         Args:
-            server_id: Catalog server ID.
-            config: Server-specific configuration (API keys, endpoints, etc.).
-            name: Optional custom display name for this connection.
+            server_id: Catalog server ID (or ``"custom"``).
+            server_name: Display name for the connection.
+            server_url: MCP server URL or ``npx:`` command — take it from the
+                catalog entry's ``serverUrl`` field.
+            config: Optional additional configuration.
+            credentials: Optional credential key-value pairs (encrypted at rest).
 
         Returns:
             dict with the connection details.
         """
-        body: dict[str, Any] = {"serverId": server_id, "config": config}
-        if name:
-            body["name"] = name
+        body: dict[str, Any] = {
+            "serverId": server_id,
+            "serverName": server_name,
+            "serverUrl": server_url,
+        }
+        if credentials:
+            body["credentials"] = credentials
+        if config:
+            body["config"] = config
         return cast(dict[str, Any], self._request("POST", "", body))
 
     def disconnect(self, connection_id: str) -> None:
@@ -262,3 +274,77 @@ class McpClient:
             dict with keys: success (bool), latencyMs, capabilities, error
         """
         return cast(dict[str, Any], self._request("POST", f"/{connection_id}/test"))
+
+    # =========================================================================
+    # GATEWAY CREDENTIALS AND OAUTH (/api/v1/gateway/mcp, needs gateway:admin)
+    # =========================================================================
+
+    _GATEWAY_MCP = "/api/v1/gateway/mcp"
+
+    def vault_credential(
+        self,
+        connection_id: str,
+        principal_kind: str,
+        principal_id: str,
+        credential_fields: dict[str, str],
+        ttl_seconds: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Vault an API-key credential so the Gateway can send it to a connected MCP server.
+
+        Args:
+            connection_id: ID of the connected MCP server (from ``list_connections``).
+            principal_kind: ``"gateway_key"`` (calls made with one gateway key) or ``"agent"``.
+            principal_id: UUID of that gateway key or agent.
+            credential_fields: For example ``{"api_key": "..."}``. Stored encrypted, never returned.
+            ttl_seconds: Optional lifetime; the server applies its own maximum.
+
+        Returns:
+            Credential metadata (no material).
+        """
+        if principal_kind not in ("gateway_key", "agent"):
+            raise ValueError("principal_kind must be 'gateway_key' or 'agent'")
+        body: dict[str, Any] = {
+            "connectionId": connection_id,
+            "principalKind": principal_kind,
+            "principalId": principal_id,
+            "credentialFields": credential_fields,
+        }
+        if ttl_seconds:
+            body["ttlSeconds"] = ttl_seconds
+        return cast(dict[str, Any], self._request("POST", "/credentials", body, prefix=self._GATEWAY_MCP))
+
+    def list_credentials(self) -> dict[str, Any]:
+        """List vaulted credential metadata for the tenant (keys: credentials, total)."""
+        return cast(dict[str, Any], self._request("GET", "/credentials", prefix=self._GATEWAY_MCP))
+
+    def revoke_credential(self, credential_id: str) -> dict[str, Any]:
+        """Revoke one vaulted credential; the Gateway stops sending it at once."""
+        return cast(dict[str, Any], self._request("DELETE", f"/credentials/{credential_id}", prefix=self._GATEWAY_MCP))
+
+    def start_oauth(self, connection_id: str, provider_config: dict[str, Any]) -> dict[str, Any]:
+        """Start an OAuth grant for a connected MCP server.
+
+        Args:
+            connection_id: ID of the connected MCP server.
+            provider_config: ``authorizeEndpoint``, ``tokenEndpoint``, ``clientId``, ``redirectUri``,
+                ``scopes`` and optional ``clientSecret`` / ``resource``.
+
+        Returns:
+            dict with ``authorizeUrl`` (open it in a browser), ``state`` and ``expiresAt``.
+        """
+        body = {"connectionId": connection_id, "providerConfig": provider_config}
+        return cast(dict[str, Any], self._request("POST", "/oauth/authorize", body, prefix=self._GATEWAY_MCP))
+
+    def refresh_oauth(self, connection_id: str) -> dict[str, Any]:
+        """Refresh the vaulted OAuth grant of one connection."""
+        return cast(
+            dict[str, Any],
+            self._request("POST", "/oauth/refresh", {"connectionId": connection_id}, prefix=self._GATEWAY_MCP),
+        )
+
+    def revoke_oauth(self, connection_id: str) -> dict[str, Any]:
+        """Revoke the vaulted OAuth grant of one connection."""
+        return cast(
+            dict[str, Any],
+            self._request("POST", "/oauth/revoke", {"connectionId": connection_id}, prefix=self._GATEWAY_MCP),
+        )

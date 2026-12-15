@@ -54,6 +54,7 @@ from .exceptions import ProxyError
 logger = logging.getLogger(__name__)
 
 DEFAULT_WS_ENDPOINT = "wss://api.clovinsec.com/ws/browser-extension"
+DEFAULT_API_BASE = "https://api.clovinsec.com"
 DEFAULT_FLUSH_INTERVAL_MS = 3000
 DEFAULT_BATCH_SIZE = 50
 DEFAULT_MAX_BODY_BYTES = 4096
@@ -85,7 +86,10 @@ class ProxyConfig:
     Attributes:
         mode: Proxy mode (intercept, inspect, forward, block, replay).
         ws_endpoint: WebSocket endpoint URL (default: wss://api.clovinsec.com/ws/browser-extension).
-        session_token: Extension session token for WebSocket auth.
+        api_base_url: HTTP(S) API base used to mint one-time WS tickets. Defaults
+            to the ws_endpoint origin (wss→https, ws→http).
+        session_token: Extension session token (``cloy_ext_*`` or user JWT) used to
+            mint the one-time WebSocket ticket.
         protocols: List of protocols to intercept (http, https, websocket, grpc).
         include_patterns: Glob patterns for URLs to intercept.
         exclude_patterns: Glob patterns for URLs to exclude (e.g. favicon, health).
@@ -97,6 +101,7 @@ class ProxyConfig:
     """
     mode: str = "intercept"
     ws_endpoint: str = DEFAULT_WS_ENDPOINT
+    api_base_url: Optional[str] = None
     session_token: str = ""
     protocols: list[str] = field(default_factory=lambda: ["http", "https", "websocket", "grpc"])
     include_patterns: list[str] = field(default_factory=lambda: ["*"])
@@ -140,9 +145,13 @@ class ProxyClient:
             config: ProxyConfig instance. Uses defaults if not provided.
         """
         self._config = config or ProxyConfig()
+        self._api_base = (self._config.api_base_url or "").strip() or _api_base_from_ws_endpoint(
+            self._config.ws_endpoint
+        )
         self._queue: list[dict[str, Any]] = []
         self._queue_lock = threading.Lock()
         self._ws: Any = None
+        self._ws_loop: Any = None
         self._ws_ready = False
         self._reconnect_attempts = 0
         self._stop_event = threading.Event()
@@ -190,14 +199,26 @@ class ProxyClient:
         """Stop the proxy — flushes remaining queue and closes WebSocket."""
         self._stop_event.set()
         self._flush_once()
-        if self._ws:
+        ws = self._ws
+        self._ws = None
+        self._ws_ready = False
+        if ws is not None:
             try:
-                self._ws.close()
+                import asyncio
+                import inspect
+
+                result = ws.close()
+                if inspect.isawaitable(result):
+                    # websockets>=14 close() is a coroutine owned by the WS
+                    # thread's loop — schedule it there instead of leaking it.
+                    loop = getattr(self, "_ws_loop", None)
+                    if loop is not None and loop.is_running():
+                        asyncio.run_coroutine_threadsafe(result, loop)
+                    else:
+                        result.close()  # type: ignore[attr-defined]
             except (OSError, RuntimeError, AttributeError) as exc:
                 logger.warning("ProxyClient WebSocket close failed: %s", exc)
                 self._emit_error(ProxyError(f"WebSocket close failed: {exc}"))
-            self._ws = None
-            self._ws_ready = False
 
     # =========================================================================
     # INTERCEPT API
@@ -574,6 +595,8 @@ class ProxyClient:
                     break
             except (OSError, RuntimeError, ConnectionError) as e:
                 self._emit_error(ProxyError(f"WebSocket connect error: {e}"))
+            except Exception as e:  # handshake rejections (e.g. InvalidStatus) must not kill the loop
+                self._emit_error(ProxyError(f"WebSocket connect error: {type(e).__name__}: {e}"))
 
             if self._stop_event.is_set():
                 break
@@ -596,17 +619,18 @@ class ProxyClient:
                 "(pip install websockets). No HTTP fallback is supported."
             ) from exc
 
-        async def _run() -> None:
-            url = self._config.ws_endpoint
-            if self._config.session_token:
-                sep = "&" if "?" in url else "?"
-                url = (
-                    f"{url}{sep}token={self._config.session_token}"
-                    f"&mode={self._config.mode}&client=python-sdk"
-                )
+        ticket = self._mint_ws_ticket()
 
-            async with websockets.connect(url) as ws:
+        async def _run() -> None:
+            url = self._ws_url(ticket)
+            # The WS origin guard admits Origin-less handshakes only when they
+            # carry a Bearer header (non-browser clients, BUG-1079); the ticket
+            # remains the real credential.
+            headers = {"Authorization": f"Bearer {(self._config.session_token or '').strip()}"}
+
+            async with websockets.connect(url, additional_headers=headers) as ws:
                 self._ws = ws
+                self._ws_loop = asyncio.get_running_loop()
                 self._ws_ready = True
                 self._reconnect_attempts = 0
                 async for message in ws:
@@ -619,6 +643,49 @@ class ProxyClient:
         finally:
             self._ws_ready = False
             self._ws = None
+            self._ws_loop = None
+
+    def _mint_ws_ticket(self) -> str:
+        """Mint a one-time ``cloy_wst_*`` ticket for ``/ws/browser-extension``.
+
+        The backend rejects raw session tokens on the socket (close 4001);
+        tickets come from ``POST /api/v1/integrations/extension/ws-ticket``
+        authenticated with the ``cloy_ext_*`` token or user JWT.
+        """
+        token = (self._config.session_token or "").strip()
+        if not token:
+            raise ProxyError("ProxyClient requires session_token to mint a WebSocket ticket")
+        try:
+            import httpx
+        except ImportError as exc:  # pragma: no cover - httpx is a hard dep
+            raise ProxyError(f"httpx is required to mint a WebSocket ticket: {exc}") from exc
+        try:
+            resp = httpx.request(
+                "POST",
+                f"{self._api_base}/api/v1/integrations/extension/ws-ticket",
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=15.0,
+            )
+        except Exception as exc:
+            raise ProxyError(f"WS ticket request failed: {exc}") from exc
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise ProxyError(f"WS ticket response was not JSON (status={resp.status_code})") from exc
+        payload = data.get("data") if isinstance(data, dict) else None
+        ticket = payload.get("ticket") if isinstance(payload, dict) else None
+        if resp.status_code >= 400 or not ticket:
+            detail = data.get("detail") or data.get("message") if isinstance(data, dict) else None
+            raise ProxyError(
+                f"WS ticket mint failed (status={resp.status_code}): {detail or 'no ticket returned'}"
+            )
+        return str(ticket)
+
+    def _ws_url(self, ticket: str) -> str:
+        """Build the WebSocket URL with the one-time ticket and client params."""
+        url = self._config.ws_endpoint
+        sep = "&" if "?" in url else "?"
+        return f"{url}{sep}ticket={ticket}&mode={self._config.mode}&client=python-sdk"
 
     def _handle_server_message(self, raw: str) -> None:
         try:
@@ -682,6 +749,15 @@ class ProxyClient:
 # UTILS
 # =============================================================================
 
+def _api_base_from_ws_endpoint(ws_endpoint: str) -> str:
+    """Derive the HTTP(S) API origin from a ws(s):// endpoint URL."""
+    parsed = urlparse(ws_endpoint or "")
+    scheme = {"wss": "https", "ws": "http"}.get(parsed.scheme)
+    if scheme and parsed.netloc:
+        return f"{scheme}://{parsed.netloc}"
+    return DEFAULT_API_BASE
+
+
 def _now_iso() -> str:
     """Return the current UTC time as an ISO-8601 string."""
     return datetime.now(timezone.utc).isoformat()
@@ -734,5 +810,7 @@ def _match_glob(s: str, pattern: str) -> bool:
     Returns:
         True if the URL matches the pattern.
     """
-    regex = re.escape(pattern).replace(r"\*\*", ".+").replace(r"\*", "[^/]*")
+    # ``*`` must cross ``/`` — URL patterns like the shipped defaults
+    # ("*", "*/favicon.ico") only work when the wildcard matches full URLs.
+    regex = re.escape(pattern).replace(r"\*\*", ".+").replace(r"\*", ".*")
     return bool(re.match(f"^{regex}$", s))

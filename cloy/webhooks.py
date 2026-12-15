@@ -200,29 +200,41 @@ class WebhooksClient:
         """Create a new webhook subscription.
 
         Args:
-            name: Human-readable webhook name.
+            name: Human-readable webhook name (sent as ``description``).
             url: Target URL to POST events to.
-            events: Event types to subscribe to
-                    (e.g. "finding.created", "scan.completed").
-            secret: Optional HMAC signing secret for payload verification.
-            enabled: Whether the webhook is active.
+            events: Event types to subscribe to — the backend ``WebhookEvent``
+                    enum, e.g. "agent.completed", "scan.completed",
+                    "vulnerability.found", "report.ready".
+            secret: Not supported — the API generates the HMAC signing secret
+                    and returns it once in the create response. Pass nothing.
+            enabled: Must be True (default); the API always creates active
+                    webhooks and has no disable route.
 
         Returns:
-            dict with the created webhook details.
+            dict with the created webhook details, including ``secret``
+            (shown once — store it securely).
 
         Raises:
-            ValueError: If the webhook URL is invalid or unsafe.
+            ValueError: If the webhook URL is invalid or unsafe, or if
+                ``secret``/``enabled=False`` is requested (unsupported).
         """
+        if secret is not None:
+            raise ValueError(
+                "create_webhook: custom secrets are not supported — the API "
+                "generates the signing secret and returns it once in the response"
+            )
+        if enabled is not True:
+            raise ValueError(
+                "create_webhook: enabled=False is not supported — the API "
+                "always creates active webhooks"
+            )
         if not validate_target(url):
             raise ValueError(f"Invalid webhook URL: {url}")
         body: dict[str, Any] = {
-            "name": name,
             "url": url,
             "events": events,
-            "enabled": enabled,
+            "description": name,
         }
-        if secret:
-            body["secret"] = secret
         return cast(dict[str, Any], self._request("POST", "", body))
 
     def delete_webhook(self, webhook_id: str) -> None:
@@ -239,22 +251,31 @@ class WebhooksClient:
         status: Optional[str] = None,
         limit: int = 50,
     ) -> dict[str, Any]:
-        """List recent delivery events for webhooks.
+        """List recent outbound delivery events for webhooks.
+
+        Reads ``GET /api/v1/webhooks/deliveries`` — the durable delivery log —
+        not the ``/events`` catalog of subscribable event types.
 
         Args:
             webhook_id: Filter to a specific webhook.
-            status: One of "delivered", "failed", "pending".
-            limit: Max events to return.
+            status: One of "delivered", "failed", "retrying", "pending".
+            limit: Max events to return (API max 200).
 
         Returns:
-            dict with keys: events (list), total (int)
+            dict with keys: events (list of delivery rows), total (int)
         """
-        params: dict[str, str] = {"limit": str(limit)}
+        params: dict[str, str] = {"limit": str(min(limit, 200))}
         if webhook_id:
             params["webhookId"] = webhook_id
         if status:
             params["status"] = status
-        return cast(dict[str, Any], self._request("GET", "/events", params=params))
+        resp = cast(dict[str, Any], self._request("GET", "/deliveries", params=params))
+        deliveries = resp.get("deliveries") if isinstance(resp, dict) else None
+        if deliveries is None and isinstance(resp, list):
+            deliveries = resp
+        if not isinstance(deliveries, list):
+            deliveries = []
+        return {"events": deliveries, "total": resp.get("total", len(deliveries)) if isinstance(resp, dict) else len(deliveries)}
 
     def test_webhook(self, webhook_id: str) -> dict[str, Any]:
         """Send a test ping to a webhook endpoint.

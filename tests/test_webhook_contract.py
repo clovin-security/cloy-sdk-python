@@ -45,7 +45,7 @@ def test_create_webhook_requires_a_target(monkeypatch):
 
 
 def test_list_webhooks_returns_the_same_type_as_create_webhook(monkeypatch):
-    # BUG-1113: create_webhook returned WebhookResult(webhook_id) but list_webhooks returned raw dicts keyed webhookId
+    # create_webhook returned WebhookResult(webhook_id) but list_webhooks returned raw dicts keyed webhookId
     from cloy import client as client_module
 
     client = CloyClient(api_key="cloy_live_" + "a" * 40, base_url="http://127.0.0.1:1")

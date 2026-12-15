@@ -202,4 +202,4 @@ class ApiKeysClient:
         Returns:
             Validation result dict.
         """
-        return cast(dict[str, Any], self._request("POST", "/validate", params={"apiKey": api_key}))
+        return cast(dict[str, Any], self._request("POST", "/validate", {"apiKey": api_key}))

@@ -226,7 +226,8 @@ class VpnClient:
         path: str,
         body: Optional[dict[str, Any]] = None,
         params: Optional[dict[str, str]] = None,
-    ) -> dict[str, Any]:
+        allow_list: bool = False,
+    ) -> Any:
         url = f"{BASE_PATH}{path}"
         extra_headers, req_id = build_request_headers(method, extra=None)
         self._last_request_id = req_id
@@ -245,7 +246,17 @@ class VpnClient:
             error_factory=VpnApiError,
         )
 
-        data = parse_response_json(resp, error_factory=VpnApiError)
+        if allow_list and resp.is_success:
+            try:
+                data = resp.json()
+            except ValueError as exc:
+                raise VpnApiError(
+                    f"Invalid JSON response (status={resp.status_code}): {exc}",
+                    resp.status_code,
+                    None,
+                ) from exc
+        else:
+            data = parse_response_json(resp, error_factory=VpnApiError)
 
         if self._on_response:
             self._on_response(method, path, resp.status_code, time.monotonic() - start, self._last_request_id)
@@ -272,7 +283,7 @@ class VpnClient:
         params: dict[str, str] = {}
         if category:
             params["category"] = category
-        resp = self._request("GET", "/providers", params=params)
+        resp = self._request("GET", "/providers", params=params, allow_list=True)
         items = resp if isinstance(resp, list) else resp.get("data", [])
         return [VpnProviderInfo.from_dict(p) for p in items]
 

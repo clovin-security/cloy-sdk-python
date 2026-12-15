@@ -28,8 +28,13 @@ Note:
     monitor. DLP findings never carry matched values.
 
     Auth contract (current backend):
-      - /api/v1/gateway/client/* → Authorization: Bearer <JWT>
-        + X-Client-Token + DPoP when the session enrolled a client-held key
+      - /api/v1/gateway/client/* → Authorization: Bearer <JWT or a cloy_ API key>
+        + X-Client-Token + DPoP when the session enrolled a client-held key.
+        An unattended app should use an API key scoped ``gateway:client``: it is accepted by
+        register, policy, events and heartbeat only (the backend guard is built; the key
+        service must list the scope as an owner-granted key scope, see the Gateway doc, G-12).
+        A key whose scopes are ``gateway:view`` also works but can read events too. Read from
+        the code, not yet run against a live backend.
       - /gateway/proxy/* → Cloy-Gateway-Key (CLOY_GATEWAY_PROXY_API_KEY)
       - client_token from register is session material, not a JWT replacement
 """
