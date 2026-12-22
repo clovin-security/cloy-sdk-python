@@ -60,6 +60,7 @@ strict = true
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 # Unit suites moved to the CLOY test hub; keep package-local `tests/` for
 # package-only extras when present.
 testpaths = ["tests"]
