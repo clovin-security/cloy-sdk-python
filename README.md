@@ -13,8 +13,11 @@ Python or CI/CD.
 ## Install
 
 ```bash
-pip install cloy-sdk
+curl -fsSL https://api.clovinsec.com/sdk/install.sh | bash
+# Windows PowerShell: iwr -useb https://api.clovinsec.com/sdk/install.ps1 | iex
 ```
+
+We do not publish this SDK on PyPI: install it only from the address above.
 
 ## Quick Start
 
